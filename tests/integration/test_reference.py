@@ -4,13 +4,14 @@ from collections import defaultdict
 import numpy as np
 import pytest
 
+from stride import _native
 from stride.config import load_spec
 from stride.generation import generate
 from stride.loading import load_weights
 from stride.manifest import WEIGHTS_NAME
 from stride.reference.kv import KeyValueCache
 from stride.reference.model import forward
-from stride.runtime import BACKENDS, open_backend
+from stride.runtime import open_backend
 from stride.sampling import SamplingSettings
 from stride.text import TextCodec, TextStream
 
@@ -48,7 +49,7 @@ def weights(snapshot_directory, spec):
 
 @pytest.fixture(scope="module")
 def codec(snapshot_directory):
-    return TextCodec(snapshot_directory / "tokenizer.json")
+    return TextCodec(snapshot_directory)
 
 
 @pytest.fixture(scope="module")
@@ -154,8 +155,30 @@ def test_native_logits_match_the_oracle(spec, weights, cases):
             pending = [token]
 
 
-@pytest.mark.parametrize("backend_name", [name for name in BACKENDS if name != "cpu-scalar"])
+@pytest.mark.parametrize(
+    ("backend_name", "max_normalized_rms"), [("metal-fp32", 2e-4), ("metal", 0.01)]
+)
+def test_metal_logits_match_the_oracle(spec, weights, cases, backend_name, max_normalized_rms):
+    if not hasattr(_native, "MetalModel"):
+        pytest.skip("this build does not include Metal")
+    backend = open_backend(backend_name, spec, weights)
+    for name, case in cases.items():
+        cache = backend.create_cache(len(case["ids"]) + len(case["generated_ids"]))
+        pending = case["ids"]
+        for step, token in enumerate(case["generated_ids"].tolist()):
+            logits, expected = backend.forward(pending, cache), case["step_logits"][step]
+            label = f"{name} step {step}"
+            assert normalized_rms(logits, expected) <= max_normalized_rms, label
+            second, first = np.sort(expected)[-2:]
+            if first - second > 2 * np.max(np.abs(logits - expected)):
+                assert int(np.argmax(logits)) == token, label
+            pending = [token]
+
+
+@pytest.mark.parametrize("backend_name", ["cpu", "metal-fp32", "numpy"])
 def test_generation_matches_the_oracle(spec, weights, codec, cases, backend_name):
+    if backend_name.startswith("metal") and not hasattr(_native, "MetalModel"):
+        pytest.skip("this build does not include Metal")
     backend = open_backend(backend_name, spec, weights)
     for name, case in cases.items():
         events = list(
@@ -166,6 +189,7 @@ def test_generation_matches_the_oracle(spec, weights, codec, cases, backend_name
                 len(case["generated_ids"]),
                 SamplingSettings(),
                 TextStream(codec),
+                spec.max_positions,
             )
         )
         assert [event.token for event in events] == case["generated_ids"].tolist(), name

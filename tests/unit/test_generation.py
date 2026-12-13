@@ -1,11 +1,19 @@
+import json
+
 import numpy as np
 import pytest
 from tokenizers import AddedToken, Tokenizer, decoders, models
 
-from stride.generation import RequestError, generate
+from stride.generation import RequestError, generate, validate_request
 from stride.runtime import NumpyBackend
 from stride.sampling import SamplingSettings
-from stride.text import TextCodec, TextError, TextStream, byte_level_alphabet
+from stride.text import (
+    TextCodec,
+    TextError,
+    TextStream,
+    byte_level_alphabet,
+    read_default_system,
+)
 
 PROMPT = [5, 61, 0, 17]
 
@@ -19,9 +27,11 @@ def codec(tmp_path_factory):
     tokenizer.decoder = decoders.ByteLevel()
     tokenizer.add_special_tokens([AddedToken("<|end|>", special=True)])
     tokenizer.add_tokens(["<tool>"])
-    path = tmp_path_factory.mktemp("tokenizer") / "tokenizer.json"
-    tokenizer.save(str(path))
-    return TextCodec(path)
+    directory = tmp_path_factory.mktemp("tokenizer")
+    tokenizer.save(str(directory / "tokenizer.json"))
+    template = r"{{- '<|im_start|>system\nBe brief.<|im_end|>\n' }}"
+    (directory / "tokenizer_config.json").write_text(json.dumps({"chat_template": template}))
+    return TextCodec(directory)
 
 
 def ids_for(codec, content):
@@ -119,6 +129,7 @@ def collect(toy_spec, toy_weights, codec, max_new_tokens=12, stops=(), use_cache
             max_new_tokens,
             SamplingSettings(**sampling),
             TextStream(codec, stops),
+            toy_spec.max_positions,
             use_cache,
         )
     )
@@ -191,5 +202,26 @@ def test_invalid_request_is_rejected(toy_spec, toy_weights, codec, prompt, max_n
                 max_new_tokens,
                 SamplingSettings(),
                 TextStream(codec),
+                toy_spec.max_positions,
             )
         )
+
+
+def test_default_system_message_comes_from_the_template(codec):
+    rendered = codec.render_chat([{"role": "user", "content": "A"}])
+    assert rendered.startswith("<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nA")
+
+
+@pytest.mark.parametrize("template", ["", "no default", "<|im_start|>system\\nA<|im_end|>\\n" * 2])
+def test_template_without_one_default_system_message_is_rejected(tmp_path, template):
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"chat_template": template}))
+    with pytest.raises(TextError, match="default system"):
+        read_default_system(tmp_path)
+
+
+def test_sequence_limit_is_configurable(toy_spec):
+    validate_request(toy_spec, [1] * 10, 10, 20)
+    with pytest.raises(RequestError, match="19-token limit"):
+        validate_request(toy_spec, [1] * 10, 10, 19)
+    with pytest.raises(RequestError, match="64-token limit"):
+        validate_request(toy_spec, [1] * 60, 5, 1000)

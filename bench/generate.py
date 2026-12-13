@@ -1,4 +1,5 @@
 import argparse
+import dataclasses
 import json
 import resource
 import statistics
@@ -14,6 +15,7 @@ from stride.config import ModelSpec, load_spec
 from stride.loading import load_weights
 from stride.manifest import WEIGHTS_NAME, verify_snapshot
 from stride.runtime import BACKENDS, Backend, open_backend
+from stride.settings import load_settings
 from stride.text import TextCodec, TextStream
 from tools.inspect_host import sysctl
 
@@ -95,7 +97,7 @@ def measure_startup(directory: Path, spec: ModelSpec) -> dict:
                 lambda: subprocess.run([sys.executable, "-c", "import stride.cli"], check=True),
             ),
             ("verify_ns", lambda: verify_snapshot(directory / "manifest.json")),
-            ("tokenizer_ns", lambda: TextCodec(directory / "tokenizer.json")),
+            ("tokenizer_ns", lambda: TextCodec(directory)),
             ("load_ns", lambda: load_weights(directory / WEIGHTS_NAME, spec)),
         ):
             started_ns = time.perf_counter_ns()
@@ -111,6 +113,7 @@ def main() -> None:
     parser.add_argument("--input-length", type=int, required=True)
     parser.add_argument("--output-length", type=int, required=True)
     parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--settings", type=Path)
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--timeout-seconds", type=float, default=120)
     parser.add_argument("--out", type=Path, required=True)
@@ -120,12 +123,15 @@ def main() -> None:
     if arguments.out.exists():
         parser.error(f"{arguments.out} already exists")
 
+    settings = load_settings(arguments.settings)
     directory = verify_snapshot(arguments.manifest)
     spec = load_spec(directory)
-    codec = TextCodec(directory / "tokenizer.json")
+    codec = TextCodec(directory)
     manifest = run_manifest()
     startup = measure_startup(directory, spec)
-    backend = open_backend(arguments.backend, spec, load_weights(directory / WEIGHTS_NAME, spec))
+    weights = load_weights(directory / WEIGHTS_NAME, spec)
+    backend = open_backend(arguments.backend, spec, weights, settings.gpu)
+    del weights
     passage_ids = codec.encode(PROMPT)
     repeats = arguments.input_length // len(passage_ids) + 1
     prompt_ids = (passage_ids * repeats)[: arguments.input_length]
@@ -146,7 +152,7 @@ def main() -> None:
         raise RuntimeError("repeated runs generated different tokens")
     record = manifest | {
         "backend": arguments.backend,
-        "dtype": "float32",
+        "settings": dataclasses.asdict(settings),
         "input_tokens": arguments.input_length,
         "output_tokens": arguments.output_length,
         "stop_tokens_ignored": True,

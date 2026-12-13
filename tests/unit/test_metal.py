@@ -1,0 +1,199 @@
+import dataclasses
+import gc
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+
+from stride import _native
+from stride.config import ModelSpec
+from stride.loading import assemble_weights, expected_shapes
+from stride.runtime import BackendError, open_backend
+from stride.settings import GpuSettings
+
+pytestmark = pytest.mark.skipif(
+    not hasattr(_native, "MetalModel"), reason="this build does not include Metal"
+)
+
+MAX_FP16_NORMALIZED_RMS = 0.01
+IDS = [5, 61, 0, 17, 17, 42, 3, 8, 8, 30]
+
+
+def random_model(spec, seed=0):
+    generator = np.random.default_rng(seed)
+    tensors = {
+        name: (generator.normal(0, 0.3, shape) + name.endswith("norm.weight")).astype(np.float32)
+        for name, shape in expected_shapes(spec).items()
+    }
+    return assemble_weights(spec, tensors)
+
+
+@pytest.fixture(params=["metal", "metal-fp32"])
+def precision(request):
+    return request.param
+
+
+@pytest.fixture
+def backend(precision, toy_spec, toy_weights):
+    return open_backend(precision, toy_spec, toy_weights)
+
+
+def assert_close(actual, expected, precision):
+    if precision == "metal-fp32":
+        np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
+        return
+    normalized_rms = np.sqrt(np.mean((actual - expected) ** 2) / np.mean(expected**2))
+    assert normalized_rms <= MAX_FP16_NORMALIZED_RMS
+
+
+def test_fp32_activations_match_the_oracle(toy, toy_spec, toy_weights):
+    backend = open_backend("metal-fp32", toy_spec, toy_weights)
+    recorded = defaultdict(list)
+    logits = backend.model.forward(
+        toy["ids"],
+        backend.create_cache(len(toy["ids"])),
+        lambda name, activation: recorded[name].append(activation),
+    )
+    np.testing.assert_allclose(logits, toy["tied_logits"][-1], rtol=1e-4, atol=1e-5)
+    for name in ("q_rotated", "k_rotated", "v", "attention_output", "mlp_output", "layer_output"):
+        expected = toy[f"activation.{name}"]
+        if expected.ndim == 4:
+            layers, heads, rows, width = expected.shape
+            expected = expected.transpose(0, 2, 1, 3).reshape(layers, rows, heads * width)
+        np.testing.assert_allclose(recorded[name], expected, rtol=1e-4, atol=1e-5, err_msg=name)
+
+
+@pytest.mark.parametrize("chunks", [[10], [1] * 10, [3, 1, 6], [2, 8]])
+def test_chunks_match_the_numpy_reference(toy_spec, toy_weights, backend, precision, chunks):
+    reference = open_backend("numpy", toy_spec, toy_weights)
+    cache, reference_cache = backend.create_cache(10), reference.create_cache(10)
+    position = 0
+    for rows in chunks:
+        ids = IDS[position : position + rows]
+        position += rows
+        expected = reference.forward(ids, reference_cache)
+        assert_close(backend.forward(ids, cache), expected, precision)
+        assert cache.committed_tokens == position
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        GpuSettings(prompt_rows_per_submission=1),
+        GpuSettings(prompt_rows_per_submission=7),
+        GpuSettings(attention_score_bytes=1),
+        GpuSettings(attention_score_bytes=40_000),
+        GpuSettings(decode_threads_per_head=1),
+        GpuSettings(decode_threads_per_head=1 << 20),
+    ],
+)
+@pytest.mark.parametrize(
+    ("query_heads", "kv_heads", "width"), [(6, 2, 4), (5, 1, 8), (3, 3, 64), (2, 1, 132)]
+)
+def test_any_tuning_and_head_layout_matches_the_reference(settings, query_heads, kv_heads, width):
+    spec = ModelSpec(
+        layers=2,
+        channels=query_heads * width,
+        intermediate_channels=37,
+        query_heads=query_heads,
+        kv_heads=kv_heads,
+        vocabulary_rows=45,
+        max_positions=200,
+        norm_epsilon=1e-6,
+        rope_base=10000.0,
+        stop_ids=(),
+    )
+    weights = random_model(spec)
+    ids = np.random.default_rng(1).integers(0, 45, 70)
+    reference = open_backend("numpy", spec, weights)
+    backend = open_backend("metal-fp32", spec, weights, settings)
+    cache, reference_cache = backend.create_cache(80), reference.create_cache(80)
+    for part in (ids[:66], ids[66:67], ids[67:]):
+        actual = backend.forward(part, cache)
+        expected = reference.forward(part, reference_cache)
+        np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=1e-4)
+
+
+def test_head_width_without_whole_vectors_is_rejected(toy_spec):
+    spec = dataclasses.replace(toy_spec, channels=24, query_heads=4, kv_heads=2)
+    with pytest.raises(ValueError, match="divisible by 4"):
+        open_backend("metal", spec, random_model(spec))
+
+
+def test_weight_outside_half_range_is_rejected(toy_spec, toy_weights):
+    final_norm = toy_weights.final_norm.copy()
+    final_norm[0] = 70000
+    with pytest.raises(ValueError, match="too large"):
+        open_backend("metal", toy_spec, dataclasses.replace(toy_weights, final_norm=final_norm))
+
+
+def test_memory_budget_is_enforced(toy_spec, toy_weights):
+    with pytest.raises((BackendError, MemoryError)):
+        open_backend("metal", toy_spec, toy_weights, GpuSettings(working_set_fraction=1e-9))
+
+
+@pytest.mark.parametrize("ids", [[], [-1], [64], [0] * 11])
+def test_invalid_ids_leave_the_cache_unchanged(backend, ids):
+    cache = backend.create_cache(10)
+    backend.forward([1], cache)
+    with pytest.raises(ValueError):
+        backend.forward(ids, cache)
+    assert cache.committed_tokens == 1
+
+
+def test_cache_from_another_model_is_rejected(toy_spec, toy_weights, backend):
+    other = open_backend("metal", toy_spec, toy_weights)
+    with pytest.raises(ValueError, match="different model"):
+        backend.forward([1], other.create_cache(4))
+
+
+def test_cache_keeps_its_model_alive(toy_spec, toy_weights):
+    backend = open_backend("metal", toy_spec, toy_weights)
+    model, cache = backend.model, backend.create_cache(4)
+    del backend, model
+    gc.collect()
+    assert cache.committed_tokens == 0
+
+
+def test_failed_recorder_leaves_the_cache_usable(backend, precision):
+    cache = backend.create_cache(10)
+    backend.forward(IDS[:4], cache)
+
+    def fail(name, activation):
+        if name == "mlp_output":
+            raise KeyError("injected")
+
+    with pytest.raises(KeyError, match="injected"):
+        backend.model.forward(np.array([60, 60]), cache, fail)
+    assert cache.committed_tokens == 4
+    expected = backend.forward(IDS, backend.create_cache(10))
+    assert_close(backend.forward(IDS[4:], cache), expected, precision)
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_nonfinite_activation_names_the_layer(toy_spec, toy_weights, rows):
+    down_weight = toy_weights.layers[1].down_weight.copy()
+    down_weight[0, 0] = np.nan
+    layers = (
+        toy_weights.layers[0],
+        dataclasses.replace(toy_weights.layers[1], down_weight=down_weight),
+    )
+    backend = open_backend("metal-fp32", toy_spec, dataclasses.replace(toy_weights, layers=layers))
+    cache = backend.create_cache(4)
+    with pytest.raises(FloatingPointError, match="layer 1"):
+        backend.forward([1] * rows, cache)
+    assert cache.committed_tokens == 0
+
+
+def test_concurrent_sequences_do_not_mix(backend, precision):
+    prompts = [IDS[start:] + IDS[:start] for start in range(6)]
+    expected = [backend.forward(prompt, backend.create_cache(10)) for prompt in prompts]
+
+    def stepwise(prompt):
+        cache = backend.create_cache(10)
+        return [backend.forward([token], cache) for token in prompt][-1]
+
+    with ThreadPoolExecutor(6) as pool:
+        for actual, reference in zip(pool.map(stepwise, prompts), expected, strict=True):
+            assert_close(actual, reference, precision)

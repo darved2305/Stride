@@ -8,6 +8,10 @@
 
 #include "stride/model.hpp"
 
+#ifdef STRIDE_USE_METAL
+#include "stride/metal.hpp"
+#endif
+
 namespace py = pybind11;
 
 namespace {
@@ -77,8 +81,8 @@ FloatArray copy_matrix(stride::ConstMatrix source) {
     return copy;
 }
 
-FloatArray forward(stride::Model& model, const IdArray& ids, stride::KeyValueCache& cache,
-                   const py::object& record) {
+template <typename Model, typename Cache>
+FloatArray forward(Model& model, const IdArray& ids, Cache& cache, const py::object& record) {
     if (ids.ndim() != 1) {
         throw std::invalid_argument("token IDs must be one-dimensional");
     }
@@ -114,6 +118,55 @@ void project(const std::string& kernels, const FloatArray& x, const FloatArray& 
                          stride::Matrix({y.mutable_data(), static_cast<std::size_t>(y.size())},
                                         {extent(y, 0), extent(y, 1)}));
 }
+
+
+#ifdef STRIDE_USE_METAL
+void bind_metal(py::module_& module) {
+    using stride::metal::DeviceInfo;
+    using stride::metal::KeyValueCache;
+    using stride::metal::Model;
+    using stride::metal::Precision;
+
+    py::class_<DeviceInfo>(module, "MetalDeviceInfo")
+        .def_readonly("name", &DeviceInfo::name)
+        .def_readonly("recommended_working_set_bytes", &DeviceInfo::recommended_working_set_bytes)
+        .def_readonly("allocated_bytes", &DeviceInfo::allocated_bytes)
+        .def_readonly("execution_width", &DeviceInfo::execution_width)
+        .def_readonly("max_threads_per_threadgroup", &DeviceInfo::max_threads_per_threadgroup);
+
+    py::class_<KeyValueCache>(module, "MetalKeyValueCache")
+        .def_property_readonly("committed_tokens", &KeyValueCache::committed_tokens)
+        .def_property_readonly("capacity_tokens", &KeyValueCache::capacity_tokens)
+        .def_property_readonly("storage_bytes", &KeyValueCache::storage_bytes);
+
+    py::class_<Model>(module, "MetalModel")
+        .def(py::init([](const py::object& spec, const py::object& weights,
+                         const std::string& precision, const py::object& tuning) {
+                 if (precision != "float16" && precision != "float32") {
+                     throw std::invalid_argument("unknown precision: " + precision);
+                 }
+                 const stride::ModelShape shape = bind_shape(spec);
+                 const stride::ModelWeights bound = bind_weights(weights);
+                 const auto count = [&](const char* name) {
+                     return tuning.attr(name).cast<std::size_t>();
+                 };
+                 const stride::metal::Tuning limits{
+                     count("prompt_rows_per_submission"), count("attention_score_bytes"),
+                     count("decode_threads_per_head"),
+                     tuning.attr("working_set_fraction").cast<double>()};
+                 const py::gil_scoped_release release;
+                 return std::make_unique<Model>(
+                     shape, bound, precision == "float16" ? Precision::float16 : Precision::float32,
+                     limits);
+             }),
+             py::arg("spec"), py::arg("weights"), py::arg("precision"), py::arg("tuning"))
+        .def("create_cache", &Model::create_cache, py::arg("capacity_tokens"),
+             py::keep_alive<0, 1>())
+        .def("forward", &forward<Model, KeyValueCache>, py::arg("ids").noconvert(),
+             py::arg("cache"), py::arg("record") = py::none())
+        .def("device_info", &Model::device_info);
+}
+#endif
 
 }
 
@@ -153,7 +206,11 @@ PYBIND11_MODULE(_native, module) {
                                                         parse_kernels(kernels));
              }),
              py::arg("spec"), py::arg("weights"), py::arg("kernels"))
-        .def("forward", &forward, py::arg("ids").noconvert(), py::arg("cache"),
+        .def("forward", &forward<stride::Model, stride::KeyValueCache>, py::arg("ids").noconvert(), py::arg("cache"),
              py::arg("record") = py::none())
         .def("arena_usage", &stride::Model::arena_usage);
+
+#ifdef STRIDE_USE_METAL
+    bind_metal(module);
+#endif
 }

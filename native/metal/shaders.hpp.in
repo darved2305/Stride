@@ -1,0 +1,7 @@
+#pragma once
+
+namespace stride::metal {
+
+inline constexpr const char* kShaderSource = R"METAL(@STRIDE_SHADER_SOURCE@)METAL";
+
+}

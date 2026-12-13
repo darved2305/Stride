@@ -1,9 +1,11 @@
 import codecs
+import json
+import re
 from pathlib import Path
 
 from tokenizers import Tokenizer
 
-DEFAULT_SYSTEM = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+DEFAULT_SYSTEM_PATTERN = re.compile(r"<\|im_start\|>system\\n(?P<text>[^<{'\\]+)<\|im_end\|>\\n")
 
 
 class TextError(ValueError):
@@ -18,9 +20,18 @@ def byte_level_alphabet() -> dict[str, int]:
     return alphabet
 
 
+def read_default_system(directory: Path) -> str:
+    config = json.loads((directory / "tokenizer_config.json").read_text(encoding="utf-8"))
+    matches = DEFAULT_SYSTEM_PATTERN.findall(config.get("chat_template", ""))
+    if len(matches) != 1:
+        raise TextError("the chat template does not define one default system message")
+    return matches[0]
+
+
 class TextCodec:
-    def __init__(self, tokenizer_path: Path):
-        self._tokenizer = Tokenizer.from_file(str(tokenizer_path))
+    def __init__(self, directory: Path):
+        self._tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
+        self._default_system = read_default_system(directory)
         added = self._tokenizer.get_added_tokens_decoder()
         self._control_ids = {token for token, entry in added.items() if entry.special}
         self._added_content = [entry.content for entry in added.values()]
@@ -64,7 +75,7 @@ class TextCodec:
                 "assistant messages ending with user"
             )
         if roles[0] != "system":
-            messages = [{"role": "system", "content": DEFAULT_SYSTEM}, *messages]
+            messages = [{"role": "system", "content": self._default_system}, *messages]
         rendered = "".join(
             f"<|im_start|>{message['role']}\n{message['content']}<|im_end|>\n"
             for message in messages

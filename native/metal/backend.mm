@@ -1,0 +1,860 @@
+#include "stride/metal.hpp"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <stdexcept>
+#include <utility>
+
+#include "shaders.hpp"
+#include "stride/arena.hpp"
+#include "stride/cpu.hpp"
+
+namespace stride::metal {
+
+namespace {
+
+constexpr std::size_t kMemoryAlignment = 16;
+constexpr std::uint32_t kEveryLayerFinite = std::numeric_limits<std::uint32_t>::max();
+
+struct ProjectionShape {
+    std::uint32_t inputs;
+    std::uint32_t outputs;
+};
+
+struct AttentionShape {
+    std::uint32_t query_heads;
+    std::uint32_t kv_heads;
+    std::uint32_t head_width;
+    std::uint32_t cached_tokens;
+    std::uint32_t capacity_tokens;
+};
+
+enum Slot : std::size_t {
+    kHidden,
+    kLogits,
+    kNormalized,
+    kQ,
+    kK,
+    kV,
+    kAttended,
+    kAttentionOutput,
+    kMlpInput,
+    kGate,
+    kUp,
+    kActivated,
+    kMlpOutput,
+    kQueryHeads,
+    kScores,
+    kWeights,
+    kTotals,
+    kAttendedHeads,
+    kSlotCount,
+};
+
+enum Step : std::size_t {
+    kInputNorm,
+    kProjectQkv,
+    kAppend,
+    kAttend,
+    kProjectAttention,
+    kAddAttention,
+    kPostAttentionNorm,
+    kProjectGateUp,
+    kActivate,
+    kProjectDown,
+    kAddMlp,
+    kFinal,
+};
+
+std::uint32_t narrow(std::size_t value) {
+    if (value > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::length_error("value does not fit in a shader parameter");
+    }
+    return static_cast<std::uint32_t>(value);
+}
+
+std::string describe(NSError* error) {
+    return error == nil ? "unknown error" : error.localizedDescription.UTF8String;
+}
+
+struct Tensor {
+    id<MTLBuffer> buffer;
+    std::size_t offset_bytes;
+    std::size_t rows;
+    std::size_t columns;
+};
+
+struct LayerBuffers {
+    Tensor input_norm;
+    Tensor q_weight;
+    Tensor q_bias;
+    Tensor k_weight;
+    Tensor k_bias;
+    Tensor v_weight;
+    Tensor v_bias;
+    Tensor o_weight;
+    Tensor post_attention_norm;
+    Tensor gate_weight;
+    Tensor up_weight;
+    Tensor down_weight;
+};
+
+}
+
+struct KeyValueCache::Storage {
+    id<MTLBuffer> buffer;
+    std::size_t layer_key_bytes;
+    std::size_t layer_value_bytes;
+};
+
+struct Model::State {
+    State(const ModelShape& model_shape, const ModelWeights& weights, Precision storage,
+          const Tuning& limits);
+
+    double working_set_budget() const;
+    id<MTLBuffer> allocate(std::size_t bytes) const;
+    void grow(id<MTLBuffer> __strong& buffer, std::size_t bytes) const;
+    Tensor upload(const WeightTensor& weight) const;
+    id<MTLComputePipelineState> pipeline(NSString* name) const;
+    void prepare(std::size_t rows, std::size_t visible_tokens);
+    void prepare_inputs(std::size_t rows);
+    Tensor slot(std::size_t index, std::size_t rows, std::size_t columns) const;
+
+
+    ModelShape shape;
+    Tuning tuning;
+    std::size_t stored_element_bytes;
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLLibrary> library;
+    id<MTLComputePipelineState> embed;
+    id<MTLComputePipelineState> add_bias;
+    id<MTLComputePipelineState> silu_product;
+    id<MTLComputePipelineState> add_residual;
+    id<MTLComputePipelineState> rms_norm;
+    id<MTLComputePipelineState> project_row;
+    id<MTLComputePipelineState> rotate;
+    id<MTLComputePipelineState> append_keys_and_values;
+    id<MTLComputePipelineState> attend_last_token;
+    id<MTLComputePipelineState> split_queries;
+    id<MTLComputePipelineState> causal_weights;
+    id<MTLComputePipelineState> join_heads;
+    Tensor embedding;
+    std::vector<LayerBuffers> layers;
+    Tensor final_norm;
+    ArenaPlan plan;
+    id<MTLBuffer> scratch;
+    id<MTLBuffer> inputs;
+    std::map<std::array<std::size_t, 4>, MPSMatrixMultiplication*> multiplications;
+    std::mutex in_use;
+};
+
+namespace {
+
+class Submission {
+public:
+    explicit Submission(id<MTLCommandQueue> queue) : queue_(queue) {}
+
+    ~Submission() {
+        finish_encoding();
+        for (const id<MTLCommandBuffer>& submitted : in_flight_) {
+            [submitted waitUntilCompleted];
+        }
+    }
+
+    id<MTLComputeCommandEncoder> compute(id<MTLComputePipelineState> pipeline) {
+        if (encoder_ == nil) {
+            encoder_ = [commands() computeCommandEncoder];
+        }
+        [encoder_ setComputePipelineState:pipeline];
+        return encoder_;
+    }
+
+    id<MTLCommandBuffer> matrix_commands() {
+        finish_encoding();
+        return commands();
+    }
+
+    void commit() {
+        finish_encoding();
+        if (commands_ == nil) {
+            return;
+        }
+        [commands_ commit];
+        in_flight_.push_back(commands_);
+        commands_ = nil;
+    }
+
+    void wait() {
+        commit();
+        NSError* error = nil;
+        bool failed = false;
+        for (const id<MTLCommandBuffer>& submitted : in_flight_) {
+            [submitted waitUntilCompleted];
+            if (submitted.status != MTLCommandBufferStatusCompleted && !failed) {
+                failed = true;
+                error = submitted.error;
+            }
+        }
+        in_flight_.clear();
+        if (failed) {
+            throw std::runtime_error("GPU command failed: " + describe(error));
+        }
+    }
+
+private:
+    id<MTLCommandBuffer> commands() {
+        if (commands_ == nil) {
+            commands_ = [queue_ commandBuffer];
+        }
+        return commands_;
+    }
+
+    void finish_encoding() {
+        [encoder_ endEncoding];
+        encoder_ = nil;
+    }
+
+    id<MTLCommandQueue> queue_;
+    std::vector<id<MTLCommandBuffer>> in_flight_;
+    id<MTLCommandBuffer> commands_ = nil;
+    id<MTLComputeCommandEncoder> encoder_ = nil;
+};
+
+void bind(id<MTLComputeCommandEncoder> encoder, std::initializer_list<Tensor> tensors) {
+    NSUInteger index = 0;
+    for (const Tensor& tensor : tensors) {
+        [encoder setBuffer:tensor.buffer offset:tensor.offset_bytes atIndex:index++];
+    }
+}
+
+template <typename T>
+void bind_value(id<MTLComputeCommandEncoder> encoder, const T& value, NSUInteger index) {
+    [encoder setBytes:&value length:sizeof(T) atIndex:index];
+}
+
+void dispatch_elements(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> pipeline,
+                       std::size_t columns, std::size_t rows) {
+    const std::size_t width = std::min<std::size_t>(pipeline.maxTotalThreadsPerThreadgroup, columns);
+    [encoder dispatchThreads:MTLSizeMake(columns, rows, 1)
+        threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+}
+
+std::size_t group_threads(id<MTLComputePipelineState> pipeline, std::size_t wanted_threads,
+                          std::size_t memory_bytes_per_simdgroup) {
+    const std::size_t width = pipeline.threadExecutionWidth;
+    const std::size_t most_threads =
+        std::min<std::size_t>(wanted_threads, pipeline.maxTotalThreadsPerThreadgroup);
+    const std::size_t most_groups =
+        pipeline.device.maxThreadgroupMemoryLength / memory_bytes_per_simdgroup;
+    return std::clamp<std::size_t>(most_threads / width, 1, std::max<std::size_t>(most_groups, 1)) *
+           width;
+}
+
+std::size_t submission_rows(const Tuning& tuning, std::size_t visible_tokens) {
+    return std::clamp<std::size_t>(
+        tuning.attention_score_bytes / (visible_tokens * sizeof(float)), 1,
+        tuning.prompt_rows_per_submission);
+}
+
+std::size_t heads_per_tile(const ModelShape& shape, const Tuning& tuning, std::size_t rows,
+                           std::size_t visible_tokens) {
+    const std::size_t head_bytes = rows * visible_tokens * sizeof(float);
+    return std::clamp<std::size_t>(tuning.attention_score_bytes / head_bytes, 1,
+                                   shape.query_heads / shape.kv_heads);
+}
+
+ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, std::size_t rows,
+                       std::size_t visible_tokens) {
+    const std::size_t channels = checked_product(rows, shape.channels);
+    const std::size_t kv_channels = checked_product(rows, shape.kv_channels());
+    const std::size_t intermediate =
+        (checked_product(rows, shape.intermediate_channels) + 3) / 4 * 4;
+    const std::size_t batched_channels = rows == 1 ? 0 : channels;
+    const std::size_t scores =
+        rows == 1 ? 0
+                  : checked_product(heads_per_tile(shape, tuning, rows, visible_tokens) * rows,
+                                    visible_tokens);
+    std::vector<Lifetime> lifetimes(kSlotCount);
+    lifetimes[kHidden] = {channels, kInputNorm, kFinal};
+    lifetimes[kLogits] = {shape.vocabulary_rows, kInputNorm, kFinal};
+    lifetimes[kNormalized] = {channels, kInputNorm, kProjectQkv};
+    lifetimes[kQ] = {channels, kProjectQkv, kAttend};
+    lifetimes[kK] = {kv_channels, kProjectQkv, kAppend};
+    lifetimes[kV] = {kv_channels, kProjectQkv, kAppend};
+    lifetimes[kAttended] = {channels, kAttend, kProjectAttention};
+    lifetimes[kAttentionOutput] = {channels, kProjectAttention, kAddAttention};
+    lifetimes[kMlpInput] = {channels, kPostAttentionNorm, kProjectGateUp};
+    lifetimes[kGate] = {intermediate, kProjectGateUp, kActivate};
+    lifetimes[kUp] = {intermediate, kProjectGateUp, kActivate};
+    lifetimes[kActivated] = {intermediate, kActivate, kProjectDown};
+    lifetimes[kMlpOutput] = {channels, kProjectDown, kAddMlp};
+    lifetimes[kQueryHeads] = {batched_channels, kAttend, kAttend};
+    lifetimes[kScores] = {scores, kAttend, kAttend};
+    lifetimes[kWeights] = {scores, kAttend, kAttend};
+    lifetimes[kTotals] = {rows == 1 ? 0 : checked_product(rows, shape.query_heads), kAttend,
+                          kAttend};
+    lifetimes[kAttendedHeads] = {batched_channels, kAttend, kAttend};
+    return plan_arena(lifetimes);
+}
+
+}
+
+Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, Precision storage,
+                    const Tuning& limits)
+    : shape(model_shape),
+      tuning(limits),
+      stored_element_bytes(storage == Precision::float16 ? 2 : 4) {
+    shape.validate();
+    weights.validate(shape);
+    if (shape.head_width() % 4 != 0) {
+        throw std::invalid_argument("Metal attention needs a head width divisible by 4");
+    }
+    if (tuning.prompt_rows_per_submission == 0 || tuning.attention_score_bytes == 0 ||
+        tuning.decode_threads_per_head == 0 || !(tuning.working_set_fraction > 0) ||
+        tuning.working_set_fraction > 1) {
+        throw std::invalid_argument("GPU tuning values are out of range");
+    }
+    device = MTLCreateSystemDefaultDevice();
+    if (device == nil || !MPSSupportsMTLDevice(device)) {
+        throw std::runtime_error("no supported Metal device is available");
+    }
+    queue = [device newCommandQueue];
+    MTLCompileOptions* options = [MTLCompileOptions new];
+    options.mathMode = MTLMathModeSafe;
+    options.preprocessorMacros = @{
+        @"stored" : storage == Precision::float16 ? @"half" : @"float",
+        @"HEAD_VECTORS" : @(shape.head_width() / 4)
+    };
+    NSError* error = nil;
+    library = [device newLibraryWithSource:@(kShaderSource) options:options error:&error];
+    if (library == nil) {
+        throw std::runtime_error("shader compilation failed: " + describe(error));
+    }
+    embed = pipeline(@"embed");
+    add_bias = pipeline(@"add_bias");
+    silu_product = pipeline(@"silu_product");
+    add_residual = pipeline(@"add_residual");
+    rms_norm = pipeline(@"rms_norm");
+    project_row = pipeline(@"project_row");
+    rotate = pipeline(@"rotate");
+    append_keys_and_values = pipeline(@"append_keys_and_values");
+    attend_last_token = pipeline(@"attend_last_token");
+    split_queries = pipeline(@"split_queries");
+    causal_weights = pipeline(@"causal_weights");
+    join_heads = pipeline(@"join_heads");
+
+    const std::size_t weight_bytes = checked_product(
+        stored_element_bytes,
+        shape.vocabulary_rows * shape.channels +
+            shape.layers * (2 * shape.channels * (shape.channels + shape.kv_channels()) +
+                            3 * shape.channels * shape.intermediate_channels));
+    if (static_cast<double>(weight_bytes) > working_set_budget()) {
+        throw std::runtime_error("model weights exceed the safe GPU memory budget");
+    }
+    embedding = upload(weights.embedding);
+    final_norm = upload(weights.final_norm);
+    for (const LayerWeights& layer : weights.layers) {
+        layers.push_back({upload(layer.input_norm), upload(layer.q_weight), upload(layer.q_bias),
+                          upload(layer.k_weight), upload(layer.k_bias), upload(layer.v_weight),
+                          upload(layer.v_bias), upload(layer.o_weight),
+                          upload(layer.post_attention_norm), upload(layer.gate_weight),
+                          upload(layer.up_weight), upload(layer.down_weight)});
+    }
+}
+
+double Model::State::working_set_budget() const {
+    return static_cast<double>(device.recommendedMaxWorkingSetSize) * tuning.working_set_fraction;
+}
+
+id<MTLBuffer> Model::State::allocate(std::size_t bytes) const {
+    if (static_cast<double>(device.currentAllocatedSize) + static_cast<double>(bytes) >
+        working_set_budget()) {
+        throw std::bad_alloc();
+    }
+    const id<MTLBuffer> buffer = [device newBufferWithLength:bytes
+                                                     options:MTLResourceStorageModeShared];
+    if (buffer == nil) {
+        throw std::bad_alloc();
+    }
+    return buffer;
+}
+
+Tensor Model::State::upload(const WeightTensor& weight) const {
+    const ConstMatrix source = weight.matrix();
+    const std::size_t elements = source.extent(0) * source.extent(1);
+    const Tensor tensor{allocate(elements * stored_element_bytes), 0, source.extent(0), source.extent(1)};
+    if (stored_element_bytes == sizeof(float)) {
+        std::copy_n(source.data(), elements, static_cast<float*>(tensor.buffer.contents));
+        return tensor;
+    }
+    auto* destination = static_cast<_Float16*>(tensor.buffer.contents);
+    bool finite = true;
+    for (std::size_t index = 0; index < elements; ++index) {
+        destination[index] = static_cast<_Float16>(source.data()[index]);
+        finite &= std::isfinite(static_cast<float>(destination[index]));
+    }
+    if (!finite) {
+        throw std::invalid_argument("a weight is too large for 16-bit storage");
+    }
+    return tensor;
+}
+
+id<MTLComputePipelineState> Model::State::pipeline(NSString* name) const {
+    NSError* error = nil;
+    const id<MTLFunction> function = [library newFunctionWithName:name];
+    const id<MTLComputePipelineState> state =
+        function == nil ? nil : [device newComputePipelineStateWithFunction:function error:&error];
+    if (state == nil) {
+        throw std::runtime_error(std::string("cannot build shader ") + name.UTF8String + ": " +
+                                 describe(error));
+    }
+    return state;
+}
+
+void Model::State::prepare(std::size_t rows, std::size_t visible_tokens) {
+    plan = plan_scratch(shape, tuning, rows, visible_tokens);
+    grow(scratch, checked_product(plan.capacity_elements, sizeof(float)));
+}
+
+void Model::State::prepare_inputs(std::size_t rows) {
+    grow(inputs, checked_product(1 + checked_product(rows, 1 + shape.head_width()),
+                                 sizeof(float)));
+}
+
+void Model::State::grow(id<MTLBuffer> __strong& buffer, std::size_t bytes) const {
+    if (buffer == nil || buffer.length < bytes) {
+        buffer = nil;
+        buffer = allocate(bytes);
+    }
+}
+
+Tensor Model::State::slot(std::size_t index, std::size_t rows, std::size_t columns) const {
+    return {scratch, plan.offsets[index] * sizeof(float), rows, columns};
+}
+
+std::vector<float> read(const Tensor& tensor) {
+    const auto* start = static_cast<const std::byte*>(tensor.buffer.contents) + tensor.offset_bytes;
+    const auto* values = reinterpret_cast<const float*>(start);
+    return {values, values + tensor.rows * tensor.columns};
+}
+
+KeyValueCache::KeyValueCache(const Model* owner, std::size_t capacity_tokens,
+                             std::unique_ptr<Storage> storage)
+    : owner_(owner), capacity_tokens_(capacity_tokens), storage_(std::move(storage)) {}
+
+KeyValueCache::~KeyValueCache() = default;
+
+std::size_t KeyValueCache::storage_bytes() const {
+    return storage_->buffer.length;
+}
+
+Model::Model(const ModelShape& shape, const ModelWeights& weights, Precision precision,
+             const Tuning& tuning) {
+    @autoreleasepool {
+        state_ = std::make_unique<State>(shape, weights, precision, tuning);
+    }
+}
+
+Model::~Model() = default;
+
+std::unique_ptr<KeyValueCache> Model::create_cache(std::size_t capacity_tokens) {
+    const ModelShape& shape = state_->shape;
+    if (capacity_tokens == 0 || capacity_tokens > shape.max_positions) {
+        throw std::invalid_argument("cache capacity must be between 1 and " +
+                                    std::to_string(shape.max_positions) + " tokens");
+    }
+    const std::size_t layer_elements = checked_product(shape.kv_channels(), capacity_tokens);
+    const std::size_t key_bytes = checked_product(layer_elements, sizeof(float));
+    const std::size_t value_bytes = checked_product(layer_elements, state_->stored_element_bytes);
+    auto storage = std::make_unique<KeyValueCache::Storage>(KeyValueCache::Storage{
+        state_->allocate(checked_product(shape.layers, key_bytes + value_bytes)), key_bytes,
+        value_bytes});
+    return std::unique_ptr<KeyValueCache>(
+        new KeyValueCache(this, capacity_tokens, std::move(storage)));
+}
+
+DeviceInfo Model::device_info() const {
+    return {state_->device.name.UTF8String, state_->device.recommendedMaxWorkingSetSize,
+            state_->device.currentAllocatedSize, state_->attend_last_token.threadExecutionWidth,
+            state_->attend_last_token.maxTotalThreadsPerThreadgroup};
+}
+
+namespace {
+
+template <typename State>
+void encode_norm(const State& state, Submission& submission, const Tensor& x, const Tensor& gain,
+                 const Tensor& y) {
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(state.rms_norm);
+    bind(encoder, {x, gain, y});
+    bind_value(encoder, narrow(x.columns), 3);
+    bind_value(encoder, static_cast<float>(state.shape.norm_epsilon), 4);
+    const std::size_t threads = state.rms_norm.threadExecutionWidth;
+    [encoder dispatchThreadgroups:MTLSizeMake(x.rows, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+}
+
+void encode_row_projection(Submission& submission, id<MTLComputePipelineState> pipeline,
+                           const Tensor& x, const Tensor& weight, const Tensor& y) {
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(pipeline);
+    bind(encoder, {x, weight, y});
+    bind_value(encoder, ProjectionShape{narrow(weight.columns), narrow(weight.rows)}, 3);
+    const std::size_t threads =
+        group_threads(pipeline, pipeline.maxTotalThreadsPerThreadgroup, kMemoryAlignment);
+    const std::size_t outputs_per_group = threads / pipeline.threadExecutionWidth;
+    [encoder dispatchThreadgroups:MTLSizeMake((weight.rows + outputs_per_group - 1) /
+                                                  outputs_per_group,
+                                              1, 1)
+            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+}
+
+MPSMatrix* matrix(const Tensor& tensor, std::size_t element_bytes) {
+    MPSMatrixDescriptor* descriptor = [MPSMatrixDescriptor
+        matrixDescriptorWithRows:tensor.rows
+                         columns:tensor.columns
+                        rowBytes:tensor.columns * element_bytes
+                        dataType:element_bytes == sizeof(float) ? MPSDataTypeFloat32
+                                                                : MPSDataTypeFloat16];
+    return [[MPSMatrix alloc] initWithBuffer:tensor.buffer
+                                      offset:tensor.offset_bytes
+                                  descriptor:descriptor];
+}
+
+template <typename State>
+void encode_multiplication(State& state, Submission& submission, MPSMatrix* left, MPSMatrix* right,
+                           bool transpose_right, MPSMatrix* result) {
+    constexpr std::size_t kMaxCachedShapes = 64;
+    const std::array<std::size_t, 4> key{result.rows, result.columns, left.columns,
+                                         transpose_right};
+    if (!state.multiplications.contains(key)) {
+        if (state.multiplications.size() >= kMaxCachedShapes) {
+            state.multiplications.clear();
+        }
+        state.multiplications[key] =
+            [[MPSMatrixMultiplication alloc] initWithDevice:state.device
+                                              transposeLeft:NO
+                                             transposeRight:transpose_right
+                                                 resultRows:result.rows
+                                              resultColumns:result.columns
+                                            interiorColumns:left.columns
+                                                      alpha:1
+                                                       beta:0];
+    }
+    [state.multiplications[key] encodeToCommandBuffer:submission.matrix_commands()
+                                           leftMatrix:left
+                                          rightMatrix:right
+                                         resultMatrix:result];
+}
+
+template <typename State>
+void encode_projection(State& state, Submission& submission, const Tensor& x, const Tensor& weight,
+                       const Tensor& y) {
+    if (x.rows == 1) {
+        encode_row_projection(submission, state.project_row, x, weight, y);
+        return;
+    }
+    encode_multiplication(state, submission, matrix(x, state.stored_element_bytes),
+                          matrix(weight, state.stored_element_bytes), true,
+                          matrix(y, sizeof(float)));
+}
+
+template <typename State>
+void encode_bias(const State& state, Submission& submission, const Tensor& values,
+                 const Tensor& bias) {
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(state.add_bias);
+    bind(encoder, {values, bias});
+    bind_value(encoder, narrow(values.columns), 2);
+    dispatch_elements(encoder, state.add_bias, values.columns, values.rows);
+}
+
+template <typename State>
+void encode_rotation(const State& state, Submission& submission, const Tensor& heads,
+                     const Tensor& cosines, const Tensor& sines) {
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(state.rotate);
+    bind(encoder, {heads, cosines, sines});
+    bind_value(encoder, narrow(heads.columns), 3);
+    bind_value(encoder, narrow(cosines.columns), 4);
+    dispatch_elements(encoder, state.rotate, heads.columns / 2, heads.rows);
+}
+
+template <typename State>
+void encode_append(const State& state, Submission& submission, const Tensor& k, const Tensor& v,
+                   const Tensor& keys, const Tensor& values, const AttentionShape& shape) {
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(state.append_keys_and_values);
+    bind(encoder, {k, v, keys, values});
+    bind_value(encoder, shape, 4);
+    dispatch_elements(encoder, state.append_keys_and_values, k.columns, k.rows);
+}
+
+template <typename State>
+void encode_last_token_attention(const State& state, Submission& submission, const Tensor& q,
+                                 const Tensor& keys, const Tensor& values, const Tensor& attended,
+                                 const AttentionShape& shape) {
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(state.attend_last_token);
+    bind(encoder, {q, keys, values, attended});
+    bind_value(encoder, shape, 4);
+    const std::size_t sum_bytes = shape.head_width * sizeof(float);
+    const std::size_t threads =
+        group_threads(state.attend_last_token, state.tuning.decode_threads_per_head,
+                      2 * kMemoryAlignment + sum_bytes);
+    const std::size_t groups = threads / state.attend_last_token.threadExecutionWidth;
+    [encoder setThreadgroupMemoryLength:groups * kMemoryAlignment atIndex:0];
+    [encoder setThreadgroupMemoryLength:groups * kMemoryAlignment atIndex:1];
+    [encoder setThreadgroupMemoryLength:groups * sum_bytes atIndex:2];
+    [encoder dispatchThreadgroups:MTLSizeMake(shape.query_heads, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+}
+
+Tensor matrix_at(const Tensor& tensor, std::size_t element_offset, std::size_t element_bytes,
+                 std::size_t rows, std::size_t columns) {
+    return {tensor.buffer, tensor.offset_bytes + element_offset * element_bytes, rows, columns};
+}
+
+template <typename State>
+void encode_batched_attention(State& state, Submission& submission, const Tensor& q,
+                              const Tensor& keys, const Tensor& values, const Tensor& attended,
+                              const AttentionShape& shape) {
+    const std::size_t rows = q.rows;
+    const std::size_t width = shape.head_width;
+    const std::size_t visible_tokens = shape.cached_tokens + rows;
+    const std::size_t heads_per_group = shape.query_heads / shape.kv_heads;
+    const std::size_t tile_heads =
+        heads_per_tile(state.shape, state.tuning, rows, visible_tokens);
+    const Tensor query_heads = state.slot(kQueryHeads, shape.query_heads * rows, width);
+    const Tensor attended_heads = state.slot(kAttendedHeads, shape.query_heads * rows, width);
+    const Tensor totals = state.slot(kTotals, shape.query_heads * rows, 1);
+    const std::size_t stored_bytes = state.stored_element_bytes;
+
+    const id<MTLComputeCommandEncoder> split = submission.compute(state.split_queries);
+    bind(split, {q, query_heads});
+    bind_value(split, shape, 2);
+    dispatch_elements(split, state.split_queries, q.columns, rows);
+
+    for (std::size_t head = 0; head < shape.query_heads;) {
+        const std::size_t kv_head = head / heads_per_group;
+        const std::size_t heads = std::min(tile_heads, (kv_head + 1) * heads_per_group - head);
+        const std::size_t tile_rows = heads * rows;
+        const std::size_t cache_offset = kv_head * shape.capacity_tokens * width;
+        const std::size_t tile_offset = head * rows * width;
+        const Tensor scores = state.slot(kScores, tile_rows, visible_tokens);
+        const Tensor weights = state.slot(kWeights, tile_rows, visible_tokens);
+        encode_multiplication(
+            state, submission,
+            matrix(matrix_at(query_heads, tile_offset, sizeof(float), tile_rows, width),
+                   sizeof(float)),
+            matrix(matrix_at(keys, cache_offset, sizeof(float), visible_tokens, width),
+                   sizeof(float)),
+            true, matrix(scores, sizeof(float)));
+
+        const id<MTLComputeCommandEncoder> softmax = submission.compute(state.causal_weights);
+        bind(softmax,
+             {scores, weights, matrix_at(totals, head * rows, sizeof(float), tile_rows, 1)});
+        bind_value(softmax, shape, 3);
+        bind_value(softmax, narrow(rows), 4);
+        [softmax dispatchThreadgroups:MTLSizeMake(tile_rows, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(state.causal_weights.threadExecutionWidth, 1, 1)];
+
+        encode_multiplication(
+            state, submission, matrix(weights, stored_bytes),
+            matrix(matrix_at(values, cache_offset, stored_bytes, visible_tokens, width),
+                   stored_bytes),
+            false,
+            matrix(matrix_at(attended_heads, tile_offset, sizeof(float), tile_rows, width),
+                   sizeof(float)));
+        head += heads;
+    }
+
+    const id<MTLComputeCommandEncoder> join = submission.compute(state.join_heads);
+    bind(join, {attended_heads, totals, attended});
+    bind_value(join, shape, 3);
+    dispatch_elements(join, state.join_heads, attended.columns, rows);
+}
+
+template <typename State>
+void encode_residual(const State& state, Submission& submission, const Tensor& hidden,
+                     const Tensor& delta, const Tensor& nonfinite_layer, std::size_t layer) {
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(state.add_residual);
+    bind(encoder, {hidden, delta, nonfinite_layer});
+    bind_value(encoder, narrow(layer), 3);
+    dispatch_elements(encoder, state.add_residual, hidden.rows * hidden.columns, 1);
+}
+
+}
+
+std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCache& cache,
+                                  const Recorder& record) {
+    State& state = *state_;
+    const std::scoped_lock lock(state.in_use, cache.in_use_);
+    const ModelShape& shape = state.shape;
+    if (ids.empty()) {
+        throw std::invalid_argument("token IDs must not be empty");
+    }
+    if (cache.owner_ != this) {
+        throw std::invalid_argument("cache belongs to a different model");
+    }
+    if (ids.size() > cache.capacity_tokens_ - cache.committed_tokens_) {
+        throw std::invalid_argument(std::to_string(ids.size()) + " rows do not fit after " +
+                                    std::to_string(cache.committed_tokens_) + " of " +
+                                    std::to_string(cache.capacity_tokens_) + " cached tokens");
+    }
+    if (record &&
+        ids.size() > submission_rows(state.tuning, cache.committed_tokens_ + ids.size())) {
+        throw std::invalid_argument("too many rows to record activations");
+    }
+    for (const std::int64_t id : ids) {
+        if (id < 0 || static_cast<std::size_t>(id) >= shape.vocabulary_rows) {
+            throw std::invalid_argument("token ID is outside the vocabulary");
+        }
+    }
+
+    @autoreleasepool {
+        const std::size_t channels = shape.channels;
+        const std::size_t width = shape.head_width();
+        Submission submission(state.queue);
+        const auto observe = [&](std::string_view name, const Tensor& tensor) {
+            if (!record) {
+                return;
+            }
+            submission.wait();
+            const std::vector<float> values = read(tensor);
+            record(name, ConstMatrix(values, {tensor.rows, tensor.columns}));
+        };
+
+        const std::size_t rows_per_submission =
+            submission_rows(state.tuning, cache.committed_tokens_ + ids.size());
+        const std::size_t largest_chunk = std::min(rows_per_submission, ids.size());
+        state.prepare(largest_chunk, cache.committed_tokens_ + ids.size());
+        state.prepare_inputs(ids.size());
+        auto* input_words = static_cast<std::uint32_t*>(state.inputs.contents);
+        std::uint32_t& first_nonfinite = input_words[0];
+        first_nonfinite = kEveryLayerFinite;
+        std::transform(ids.begin(), ids.end(), input_words + 1,
+                       [](std::int64_t id) { return static_cast<std::uint32_t>(id); });
+        const std::size_t half_width = width / 2;
+        const std::size_t cosine_start = 1 + ids.size();
+        const std::size_t sine_start = cosine_start + ids.size() * half_width;
+        const auto phase_matrix = [&](std::size_t first_word) {
+            return Matrix({static_cast<float*>(state.inputs.contents) + first_word,
+                           ids.size() * half_width},
+                          {ids.size(), half_width});
+        };
+        cpu::rotary_phases(cache.committed_tokens_, shape.rope_base, phase_matrix(cosine_start),
+                           phase_matrix(sine_start));
+        const auto input = [&](std::size_t first_word, std::size_t rows, std::size_t columns) {
+            return Tensor{state.inputs, first_word * sizeof(float), rows, columns};
+        };
+        const Tensor nonfinite_layer = input(0, 1, 1);
+
+        for (std::size_t start = 0; start < ids.size(); start += rows_per_submission) {
+            const std::size_t rows = std::min(rows_per_submission, ids.size() - start);
+            const std::size_t cached_tokens = cache.committed_tokens_ + start;
+            const bool last_chunk = start + rows == ids.size();
+            const AttentionShape attention{narrow(shape.query_heads), narrow(shape.kv_heads),
+                                           narrow(width), narrow(cached_tokens),
+                                           narrow(cache.capacity_tokens_)};
+            state.prepare(rows, cached_tokens + rows);
+            const Tensor hidden = state.slot(kHidden, rows, channels);
+            const Tensor id_slot = input(1 + start, rows, 1);
+            const Tensor cosines = input(cosine_start + start * half_width, rows, half_width);
+            const Tensor sines = input(sine_start + start * half_width, rows, half_width);
+
+            const id<MTLComputeCommandEncoder> encoder = submission.compute(state.embed);
+            bind(encoder, {id_slot, state.embedding, hidden});
+            bind_value(encoder, narrow(channels), 3);
+            dispatch_elements(encoder, state.embed, channels, rows);
+            observe("embedding", hidden);
+
+            for (std::size_t layer = 0; layer < shape.layers; ++layer) {
+                const LayerBuffers& weights = state.layers[layer];
+                const KeyValueCache::Storage& storage = *cache.storage_;
+                const Tensor keys{storage.buffer, layer * storage.layer_key_bytes, 1, 1};
+                const Tensor values{storage.buffer,
+                                    shape.layers * storage.layer_key_bytes +
+                                        layer * storage.layer_value_bytes,
+                                    1, 1};
+
+                const Tensor normalized = state.slot(kNormalized, rows, channels);
+                encode_norm(state, submission, hidden, weights.input_norm, normalized);
+                const Tensor q = state.slot(kQ, rows, channels);
+                const Tensor k = state.slot(kK, rows, shape.kv_channels());
+                const Tensor v = state.slot(kV, rows, shape.kv_channels());
+                encode_projection(state, submission, normalized, weights.q_weight, q);
+                encode_projection(state, submission, normalized, weights.k_weight, k);
+                encode_projection(state, submission, normalized, weights.v_weight, v);
+                encode_bias(state, submission, q, weights.q_bias);
+                encode_bias(state, submission, k, weights.k_bias);
+                encode_bias(state, submission, v, weights.v_bias);
+                encode_rotation(state, submission, q, cosines, sines);
+                encode_rotation(state, submission, k, cosines, sines);
+                observe("q_rotated", q);
+                observe("k_rotated", k);
+                observe("v", v);
+                encode_append(state, submission, k, v, keys, values, attention);
+
+                const Tensor attended = state.slot(kAttended, rows, channels);
+                if (rows == 1) {
+                    encode_last_token_attention(state, submission, q, keys, values, attended,
+                                                attention);
+                } else {
+                    encode_batched_attention(state, submission, q, keys, values, attended,
+                                             attention);
+                }
+                const Tensor attention_output = state.slot(kAttentionOutput, rows, channels);
+                encode_projection(state, submission, attended, weights.o_weight, attention_output);
+                observe("attention_output", attention_output);
+                encode_residual(state, submission, hidden, attention_output, nonfinite_layer,
+                                layer);
+
+                const Tensor mlp_input = state.slot(kMlpInput, rows, channels);
+                encode_norm(state, submission, hidden, weights.post_attention_norm, mlp_input);
+                const Tensor gate = state.slot(kGate, rows, shape.intermediate_channels);
+                const Tensor up = state.slot(kUp, rows, shape.intermediate_channels);
+                encode_projection(state, submission, mlp_input, weights.gate_weight, gate);
+                encode_projection(state, submission, mlp_input, weights.up_weight, up);
+                const id<MTLComputeCommandEncoder> activation =
+                    submission.compute(state.silu_product);
+                const Tensor activated =
+                    state.slot(kActivated, rows, shape.intermediate_channels);
+                bind(activation, {gate, up, activated});
+                dispatch_elements(activation, state.silu_product,
+                                  (gate.rows * gate.columns + 3) / 4, 1);
+                const Tensor mlp_output = state.slot(kMlpOutput, rows, channels);
+                encode_projection(state, submission, activated, weights.down_weight, mlp_output);
+                observe("mlp_output", mlp_output);
+                encode_residual(state, submission, hidden, mlp_output, nonfinite_layer, layer);
+                observe("layer_output", hidden);
+            }
+
+            const Tensor logits = state.slot(kLogits, 1, shape.vocabulary_rows);
+            if (last_chunk) {
+                Tensor last_row = hidden;
+                last_row.offset_bytes += (rows - 1) * channels * sizeof(float);
+                last_row.rows = 1;
+                const Tensor normalized = state.slot(kNormalized, 1, channels);
+                encode_norm(state, submission, last_row, state.final_norm, normalized);
+                encode_row_projection(submission, state.project_row, normalized,
+                                      state.embedding, logits);
+            }
+            submission.commit();
+            if (last_chunk) {
+                submission.wait();
+                if (first_nonfinite != kEveryLayerFinite) {
+                    throw NonfiniteActivation("layer " + std::to_string(first_nonfinite) +
+                                              " produced a nonfinite activation");
+                }
+                std::vector<float> result = read(logits);
+                cache.committed_tokens_ += ids.size();
+                return result;
+            }
+        }
+    }
+    throw std::logic_error("forward pass ended without logits");
+}
+
+}

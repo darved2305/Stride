@@ -1,0 +1,15 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct ProjectionShape {
+    uint inputs;
+    uint outputs;
+};
+
+struct AttentionShape {
+    uint query_heads;
+    uint kv_heads;
+    uint head_width;
+    uint cached_tokens;
+    uint capacity_tokens;
+};

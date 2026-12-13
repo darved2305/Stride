@@ -12,13 +12,13 @@ from stride.loading import load_weights
 from stride.manifest import WEIGHTS_NAME, verify_snapshot
 from stride.runtime import BACKENDS, BackendError, open_backend
 from stride.sampling import SAMPLING_ORDER, SamplingError, SamplingSettings
+from stride.settings import SettingsError, load_settings
 from stride.text import TextCodec, TextError, TextStream
 
 EXIT_INVALID_INPUT = 2
 EXIT_MODEL_FAILURE = 3
 EXIT_INTERRUPTED = 130
 EXIT_OUTPUT_CLOSED = 141
-MAX_PROMPT_BYTES = 256 * 1024
 
 
 def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
@@ -37,6 +37,7 @@ def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--repetition-penalty", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--settings", type=Path, help="JSON file of limits and tuning values")
     parser.add_argument("--stop", action="append", default=[])
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--show-ids", action="store_true")
@@ -44,30 +45,30 @@ def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(arguments)
 
 
-def read_text(source: str) -> str:
+def read_text(source: str, max_bytes: int) -> str:
     try:
         if source != "-":
             with Path(source).open("rb") as file:
-                content = file.read(MAX_PROMPT_BYTES + 1)
+                content = file.read(max_bytes + 1)
         elif sys.stdin is not None:
-            content = sys.stdin.buffer.read(MAX_PROMPT_BYTES + 1)
+            content = sys.stdin.buffer.read(max_bytes + 1)
         else:
             raise RequestError("standard input is closed")
     except OSError as error:
         raise RequestError(f"cannot read input: {error}") from error
-    if len(content) > MAX_PROMPT_BYTES:
-        raise RequestError(f"input exceeds {MAX_PROMPT_BYTES} bytes")
+    if len(content) > max_bytes:
+        raise RequestError(f"input exceeds {max_bytes} bytes")
     try:
         return content.decode("utf-8")
     except UnicodeDecodeError as error:
         raise RequestError(f"input is not valid UTF-8: {error}") from error
 
 
-def read_prompt(arguments: argparse.Namespace, codec: TextCodec) -> str:
+def read_prompt(arguments: argparse.Namespace, codec: TextCodec, max_bytes: int) -> str:
     if arguments.chat is None:
-        return read_text("-") if arguments.prompt == "-" else arguments.prompt
+        return read_text("-", max_bytes) if arguments.prompt == "-" else arguments.prompt
     try:
-        messages = json.loads(read_text(arguments.chat))
+        messages = json.loads(read_text(arguments.chat, max_bytes))
     except RequestError:
         raise
     except (ValueError, RecursionError) as error:
@@ -83,6 +84,7 @@ def check_timing_path(path: Path) -> None:
 
 
 def run(arguments: argparse.Namespace) -> None:
+    settings = load_settings(arguments.settings)
     sampling = SamplingSettings(
         temperature=arguments.temperature,
         top_k=arguments.top_k,
@@ -96,11 +98,13 @@ def run(arguments: argparse.Namespace) -> None:
     started = time.perf_counter()
     directory = verify_snapshot(arguments.manifest)
     spec = load_spec(directory)
-    codec = TextCodec(directory / "tokenizer.json")
-    prompt_ids = codec.encode(read_prompt(arguments, codec))
-    validate_request(spec, prompt_ids, arguments.max_tokens)
+    codec = TextCodec(directory)
+    prompt_ids = codec.encode(read_prompt(arguments, codec, settings.max_prompt_bytes))
+    validate_request(spec, prompt_ids, arguments.max_tokens, settings.max_sequence_tokens)
     text_stream = TextStream(codec, tuple(arguments.stop))
-    backend = open_backend(arguments.backend, spec, load_weights(directory / WEIGHTS_NAME, spec))
+    weights = load_weights(directory / WEIGHTS_NAME, spec)
+    backend = open_backend(arguments.backend, spec, weights, settings.gpu)
+    del weights
     ready = time.perf_counter()
 
     generated_ids, token_seconds = [], []
@@ -112,6 +116,7 @@ def run(arguments: argparse.Namespace) -> None:
         arguments.max_tokens,
         sampling,
         text_stream,
+        settings.max_sequence_tokens,
         use_cache=not arguments.no_cache,
     ):
         token_seconds.append(time.perf_counter() - ready)
@@ -127,6 +132,7 @@ def run(arguments: argparse.Namespace) -> None:
     if arguments.timing_json is not None:
         record = {
             "backend": arguments.backend,
+            "settings": dataclasses.asdict(settings),
             "sampling": dataclasses.asdict(sampling),
             "sampling_order": SAMPLING_ORDER,
             "cache": not arguments.no_cache,
@@ -155,7 +161,7 @@ def main(arguments: list[str] | None = None) -> int:
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return EXIT_OUTPUT_CLOSED
-    except (RequestError, SamplingError, TextError) as error:
+    except (RequestError, SamplingError, SettingsError, TextError) as error:
         print(f"invalid input: {error}", file=sys.stderr)
         return EXIT_INVALID_INPUT
     except (OSError, ValueError, FloatingPointError, BackendError, MemoryError) as error:

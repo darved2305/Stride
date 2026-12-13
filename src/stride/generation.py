@@ -9,8 +9,6 @@ from stride.runtime import Backend
 from stride.sampling import SamplingSettings, choose_token
 from stride.text import TextStream
 
-MAX_SEQUENCE_TOKENS = 2048
-
 
 class RequestError(ValueError):
     pass
@@ -23,12 +21,14 @@ class TokenEvent:
     finish_reason: Literal["stop", "length"] | None
 
 
-def validate_request(spec: ModelSpec, prompt_ids: Sequence[int], max_new_tokens: int) -> None:
+def validate_request(
+    spec: ModelSpec, prompt_ids: Sequence[int], max_new_tokens: int, max_sequence_tokens: int
+) -> None:
     if not prompt_ids:
         raise RequestError("prompt is empty")
     if max_new_tokens < 1:
         raise RequestError("at least one output token is required")
-    limit = min(MAX_SEQUENCE_TOKENS, spec.max_positions)
+    limit = min(max_sequence_tokens, spec.max_positions)
     if len(prompt_ids) + max_new_tokens > limit:
         raise RequestError(
             f"{len(prompt_ids)} prompt tokens plus {max_new_tokens} output tokens "
@@ -45,9 +45,10 @@ def generate(
     max_new_tokens: int,
     sampling: SamplingSettings,
     text_stream: TextStream,
+    max_sequence_tokens: int,
     use_cache: bool = True,
 ) -> Iterator[TokenEvent]:
-    validate_request(spec, prompt_ids, max_new_tokens)
+    validate_request(spec, prompt_ids, max_new_tokens, max_sequence_tokens)
     history = list(prompt_ids)
     capacity_tokens = len(prompt_ids) + max_new_tokens - 1
     cache = backend.create_cache(capacity_tokens)
