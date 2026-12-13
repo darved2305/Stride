@@ -10,6 +10,7 @@ from stride.config import load_spec
 from stride.generation import RequestError, generate, validate_request
 from stride.loading import load_weights
 from stride.manifest import WEIGHTS_NAME, verify_snapshot
+from stride.runtime import BACKENDS, BackendError, open_backend
 from stride.sampling import SAMPLING_ORDER, SamplingError, SamplingSettings
 from stride.text import TextCodec, TextError, TextStream
 
@@ -23,7 +24,7 @@ MAX_PROMPT_BYTES = 256 * 1024
 def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="stride")
     parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--backend", choices=["numpy"], default="numpy")
+    parser.add_argument("--backend", choices=BACKENDS, default=BACKENDS[0])
     prompt = parser.add_mutually_exclusive_group(required=True)
     prompt.add_argument("--prompt", help="raw prompt, or - to read standard input")
     prompt.add_argument(
@@ -99,14 +100,14 @@ def run(arguments: argparse.Namespace) -> None:
     prompt_ids = codec.encode(read_prompt(arguments, codec))
     validate_request(spec, prompt_ids, arguments.max_tokens)
     text_stream = TextStream(codec, tuple(arguments.stop))
-    weights = load_weights(directory / WEIGHTS_NAME, spec)
+    backend = open_backend(arguments.backend, spec, load_weights(directory / WEIGHTS_NAME, spec))
     ready = time.perf_counter()
 
     generated_ids, token_seconds = [], []
     finish_reason = None
     for event in generate(
         spec,
-        weights,
+        backend,
         prompt_ids,
         arguments.max_tokens,
         sampling,
@@ -125,6 +126,7 @@ def run(arguments: argparse.Namespace) -> None:
         print(json.dumps({"prompt": prompt_ids, "generated": generated_ids}), file=sys.stderr)
     if arguments.timing_json is not None:
         record = {
+            "backend": arguments.backend,
             "sampling": dataclasses.asdict(sampling),
             "sampling_order": SAMPLING_ORDER,
             "cache": not arguments.no_cache,
@@ -156,7 +158,7 @@ def main(arguments: list[str] | None = None) -> int:
     except (RequestError, SamplingError, TextError) as error:
         print(f"invalid input: {error}", file=sys.stderr)
         return EXIT_INVALID_INPUT
-    except (OSError, ValueError, FloatingPointError) as error:
+    except (OSError, ValueError, FloatingPointError, BackendError, MemoryError) as error:
         print(f"model failure: {error}", file=sys.stderr)
         return EXIT_MODEL_FAILURE
     return 0

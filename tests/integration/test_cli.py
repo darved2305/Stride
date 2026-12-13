@@ -40,8 +40,8 @@ def test_chat_file(manifest_path, oracle_directory, tmp_path):
     text = json.loads((oracle_directory / "text.json").read_text(encoding="utf-8"))
     chat_path = tmp_path / "chat.json"
     chat_path.write_text(json.dumps(text["chats"]["chat_multi_turn"]["messages"]))
-    for cache_option in ([], ["--no-cache"]):
-        result = run(manifest_path, "--chat", str(chat_path), *cache_option)
+    for options in ([], ["--no-cache"], ["--backend", "numpy"], ["--backend", "cpu-scalar"]):
+        result = run(manifest_path, "--chat", str(chat_path), *options)
         assert result.returncode == 0, result.stderr
         assert result.stdout.decode() == index["cases"]["chat_multi_turn"]["generated_text"]
 

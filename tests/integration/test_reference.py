@@ -10,6 +10,7 @@ from stride.loading import load_weights
 from stride.manifest import WEIGHTS_NAME
 from stride.reference.kv import KeyValueCache
 from stride.reference.model import forward
+from stride.runtime import BACKENDS, open_backend
 from stride.sampling import SamplingSettings
 from stride.text import TextCodec, TextStream
 
@@ -142,12 +143,25 @@ def test_teacher_forced_logits_match_the_oracle(spec, weights, cases, use_cache)
             pending = [token] if use_cache else history
 
 
-def test_generation_matches_the_oracle(spec, weights, codec, cases):
+def test_native_logits_match_the_oracle(spec, weights, cases):
+    backend = open_backend("cpu", spec, weights)
+    for name, case in cases.items():
+        cache = backend.create_cache(len(case["ids"]) + len(case["generated_ids"]))
+        pending = case["ids"]
+        for step, token in enumerate(case["generated_ids"].tolist()):
+            logits = backend.forward(pending, cache)
+            assert_logits_match(logits, case["step_logits"][step], f"{name} step {step}")
+            pending = [token]
+
+
+@pytest.mark.parametrize("backend_name", [name for name in BACKENDS if name != "cpu-scalar"])
+def test_generation_matches_the_oracle(spec, weights, codec, cases, backend_name):
+    backend = open_backend(backend_name, spec, weights)
     for name, case in cases.items():
         events = list(
             generate(
                 spec,
-                weights,
+                backend,
                 case["ids"].tolist(),
                 len(case["generated_ids"]),
                 SamplingSettings(),

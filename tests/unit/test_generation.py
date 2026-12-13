@@ -3,6 +3,7 @@ import pytest
 from tokenizers import AddedToken, Tokenizer, decoders, models
 
 from stride.generation import RequestError, generate
+from stride.runtime import NumpyBackend
 from stride.sampling import SamplingSettings
 from stride.text import TextCodec, TextError, TextStream, byte_level_alphabet
 
@@ -113,7 +114,7 @@ def collect(toy_spec, toy_weights, codec, max_new_tokens=12, stops=(), use_cache
     return list(
         generate(
             toy_spec,
-            toy_weights,
+            NumpyBackend(toy_spec, toy_weights),
             PROMPT,
             max_new_tokens,
             SamplingSettings(**sampling),
@@ -139,7 +140,7 @@ def test_rows_without_a_token_are_never_chosen(
         logits[codec.mapped_tokens :] = 50
         return logits
 
-    monkeypatch.setattr("stride.generation.forward", prefer_padding_rows)
+    monkeypatch.setattr(NumpyBackend, "forward", prefer_padding_rows)
     events = collect(toy_spec, toy_weights, codec, temperature=temperature)
     assert events
     assert all(event.token < codec.mapped_tokens for event in events)
@@ -185,7 +186,7 @@ def test_invalid_request_is_rejected(toy_spec, toy_weights, codec, prompt, max_n
         next(
             generate(
                 toy_spec,
-                toy_weights,
+                NumpyBackend(toy_spec, toy_weights),
                 prompt,
                 max_new_tokens,
                 SamplingSettings(),

@@ -11,10 +11,9 @@ import numpy as np
 
 from bench.manifest import run_manifest
 from stride.config import ModelSpec, load_spec
-from stride.loading import ModelWeights, load_weights
+from stride.loading import load_weights
 from stride.manifest import WEIGHTS_NAME, verify_snapshot
-from stride.reference.kv import KeyValueCache
-from stride.reference.model import forward
+from stride.runtime import BACKENDS, Backend, open_backend
 from stride.text import TextCodec, TextStream
 from tools.inspect_host import sysctl
 
@@ -26,8 +25,7 @@ STARTUP_REPEATS = 5
 
 
 def timed_generation(
-    spec: ModelSpec,
-    weights: ModelWeights,
+    backend: Backend,
     codec: TextCodec,
     prompt_ids: list[int],
     output_tokens: int,
@@ -39,10 +37,13 @@ def timed_generation(
     token_ns = []
     first_text_ns = None
     started_ns = time.perf_counter_ns()
-    cache = KeyValueCache(spec, len(prompt_ids) + output_tokens - 1) if use_cache else None
+    capacity_tokens = len(prompt_ids) + output_tokens - 1
+    cache = backend.create_cache(capacity_tokens)
     pending = history
     while len(token_ns) < output_tokens:
-        token = int(np.argmax(forward(spec, weights, pending, cache)))
+        if not use_cache:
+            cache = backend.create_cache(capacity_tokens)
+        token = int(np.argmax(backend.forward(pending, cache)))
         token_ns.append(time.perf_counter_ns() - started_ns)
         if stream.push(token) and first_text_ns is None:
             first_text_ns = time.perf_counter_ns() - started_ns
@@ -106,7 +107,7 @@ def measure_startup(directory: Path, spec: ModelSpec) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--backend", choices=["numpy"], default="numpy")
+    parser.add_argument("--backend", choices=BACKENDS, default=BACKENDS[0])
     parser.add_argument("--input-length", type=int, required=True)
     parser.add_argument("--output-length", type=int, required=True)
     parser.add_argument("--runs", type=int, default=5)
@@ -124,15 +125,14 @@ def main() -> None:
     codec = TextCodec(directory / "tokenizer.json")
     manifest = run_manifest()
     startup = measure_startup(directory, spec)
-    weights = load_weights(directory / WEIGHTS_NAME, spec)
+    backend = open_backend(arguments.backend, spec, load_weights(directory / WEIGHTS_NAME, spec))
     passage_ids = codec.encode(PROMPT)
     repeats = arguments.input_length // len(passage_ids) + 1
     prompt_ids = (passage_ids * repeats)[: arguments.input_length]
 
     def generate_once() -> dict:
         return timed_generation(
-            spec,
-            weights,
+            backend,
             codec,
             prompt_ids,
             arguments.output_length,

@@ -5,9 +5,7 @@ from typing import Literal
 import numpy as np
 
 from stride.config import ModelSpec
-from stride.loading import ModelWeights
-from stride.reference.kv import KeyValueCache
-from stride.reference.model import forward
+from stride.runtime import Backend
 from stride.sampling import SamplingSettings, choose_token
 from stride.text import TextStream
 
@@ -42,7 +40,7 @@ def validate_request(spec: ModelSpec, prompt_ids: Sequence[int], max_new_tokens:
 
 def generate(
     spec: ModelSpec,
-    weights: ModelWeights,
+    backend: Backend,
     prompt_ids: Sequence[int],
     max_new_tokens: int,
     sampling: SamplingSettings,
@@ -51,10 +49,13 @@ def generate(
 ) -> Iterator[TokenEvent]:
     validate_request(spec, prompt_ids, max_new_tokens)
     history = list(prompt_ids)
-    cache = KeyValueCache(spec, len(prompt_ids) + max_new_tokens - 1) if use_cache else None
+    capacity_tokens = len(prompt_ids) + max_new_tokens - 1
+    cache = backend.create_cache(capacity_tokens)
     pending_ids = history
     for token_index in range(max_new_tokens):
-        logits = forward(spec, weights, pending_ids, cache)
+        if not use_cache:
+            cache = backend.create_cache(capacity_tokens)
+        logits = backend.forward(pending_ids, cache)
         logits[text_stream.mapped_tokens :] = -np.inf
         token = choose_token(logits, history, sampling, token_index)
         history.append(token)

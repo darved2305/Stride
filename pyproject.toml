@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling==1.33.0"]
-build-backend = "hatchling.build"
+requires = ["scikit-build-core==1.2.0", "pybind11==3.1.0"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "stride"
@@ -22,8 +22,11 @@ dev = [
 [project.scripts]
 stride = "stride.cli:main"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/stride"]
+[tool.scikit-build]
+minimum-version = "1.2"
+cmake.version = ">=3.26"
+cmake.build-type = "Release"
+wheel.packages = ["src/stride"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
