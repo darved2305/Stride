@@ -237,3 +237,18 @@ def test_int8_matches_explicitly_quantized_weights(toy_spec, toy_weights, group)
 
     for rows in (1, 2, 8, 9, 40):
         assert normalized_rms(backend, rows) <= 2 * normalized_rms(half, rows), rows
+
+
+@pytest.mark.parametrize("prompt_tokens", [32, 33, 34, 49, 50])
+@pytest.mark.parametrize("direct_rows", [1, 4, 24])
+def test_every_final_chunk_size_is_supported(
+    toy_spec, toy_weights, precision, prompt_tokens, direct_rows
+):
+    settings = GpuSettings(prompt_rows_per_submission=32, direct_rows=direct_rows)
+    ids = np.random.default_rng(prompt_tokens).integers(0, 64, prompt_tokens)
+    backend = open_backend(precision, toy_spec, toy_weights, settings)
+    reference = open_backend("numpy", toy_spec, toy_weights)
+    actual = backend.score(ids, backend.create_cache(60), prompt_tokens)
+    expected = reference.score(ids, reference.create_cache(60), prompt_tokens)
+    error = np.sqrt(np.mean((actual - expected) ** 2) / np.mean(expected**2))
+    assert error <= MAX_FP16_NORMALIZED_RMS

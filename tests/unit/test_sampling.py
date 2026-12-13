@@ -6,6 +6,7 @@ import pytest
 from stride.sampling import (
     SamplingError,
     SamplingSettings,
+    choice_is_clear,
     choose_token,
     filtered_distribution,
     penalize_repetition,
@@ -171,3 +172,24 @@ def test_sample_frequencies_match_the_distribution():
     chi_square = float(np.sum((counts[possible] - expected) ** 2 / expected))
     critical_value_three_degrees_p_001 = 16.266
     assert chi_square < critical_value_three_degrees_p_001
+
+
+def test_clear_choices_survive_bounded_logit_changes():
+    generator = np.random.default_rng(8)
+    margin = 0.1
+    clear = 0
+    for trial in range(3000):
+        logits = generator.normal(scale=2, size=12).astype(np.float32)
+        settings = SamplingSettings(
+            temperature=float(generator.choice([0.0, 0.5, 1.0, 2.0])),
+            top_k=int(generator.choice([0, 6])),
+            seed=trial,
+        )
+        if not choice_is_clear(logits, [], settings, 0, margin):
+            continue
+        clear += 1
+        expected = choose_token(logits, [], settings, 0)
+        for _ in range(5):
+            change = generator.uniform(-margin / 2, margin / 2, 12).astype(np.float32)
+            assert choose_token(logits + change, [], settings, 0) == expected
+    assert clear > 1000

@@ -20,6 +20,7 @@ struct Tuning {
     std::size_t attention_score_bytes;
     std::size_t decode_threads_per_head;
     std::size_t quantized_group;
+    std::size_t direct_rows;
     double working_set_fraction;
 };
 

@@ -40,6 +40,7 @@ def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--settings", type=Path, help="JSON file of limits and tuning values")
     parser.add_argument("--stop", action="append", default=[])
     parser.add_argument("--no-cache", action="store_true")
+    parser.add_argument("--speculate", action="store_true")
     parser.add_argument("--show-ids", action="store_true")
     parser.add_argument("--timing-json", type=Path)
     return parser.parse_args(arguments)
@@ -118,6 +119,7 @@ def run(arguments: argparse.Namespace) -> None:
         text_stream,
         settings.max_sequence_tokens,
         use_cache=not arguments.no_cache,
+        speculation=settings.speculation if arguments.speculate else None,
     ):
         token_seconds.append(time.perf_counter() - ready)
         generated_ids.append(event.token)
@@ -136,6 +138,7 @@ def run(arguments: argparse.Namespace) -> None:
             "sampling": dataclasses.asdict(sampling),
             "sampling_order": SAMPLING_ORDER,
             "cache": not arguments.no_cache,
+            "speculation": arguments.speculate,
             "prompt_tokens": len(prompt_ids),
             "generated_tokens": len(generated_ids),
             "finish_reason": finish_reason,

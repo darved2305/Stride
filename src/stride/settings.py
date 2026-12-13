@@ -21,6 +21,7 @@ class GpuSettings:
     attention_score_bytes: int = 8 << 20
     decode_threads_per_head: int = 128
     quantized_group: int = 128
+    direct_rows: int = 24
     working_set_fraction: float = 0.75
 
     def __post_init__(self):
@@ -31,6 +32,7 @@ class GpuSettings:
                 "attention_score_bytes",
                 "decode_threads_per_head",
                 "quantized_group",
+                "direct_rows",
             ),
         )
         if self.quantized_group % 4:
@@ -41,10 +43,39 @@ class GpuSettings:
 
 
 @dataclass(frozen=True)
+class SpeculationSettings:
+    shortest_match: int = 2
+    longest_match: int = 4
+    fewest_draft_tokens: int = 2
+    initial_draft_tokens: int = 4
+    most_draft_tokens: int = 32
+    recheck_margin: float = 0.1
+
+    def __post_init__(self):
+        require_positive_integers(
+            self,
+            (
+                "shortest_match",
+                "longest_match",
+                "fewest_draft_tokens",
+                "initial_draft_tokens",
+                "most_draft_tokens",
+            ),
+        )
+        if self.shortest_match > self.longest_match:
+            raise SettingsError("shortest_match must not exceed longest_match")
+        if not self.fewest_draft_tokens <= self.initial_draft_tokens <= self.most_draft_tokens:
+            raise SettingsError("initial_draft_tokens must lie between the fewest and the most")
+        if type(self.recheck_margin) not in (int, float) or not 0 <= self.recheck_margin < 100:
+            raise SettingsError("recheck_margin must be between 0 and 100")
+
+
+@dataclass(frozen=True)
 class RuntimeSettings:
     max_sequence_tokens: int = 2048
     max_prompt_bytes: int = 256 << 10
     gpu: GpuSettings = field(default_factory=GpuSettings)
+    speculation: SpeculationSettings = field(default_factory=SpeculationSettings)
 
     def __post_init__(self):
         require_positive_integers(self, ("max_sequence_tokens", "max_prompt_bytes"))
@@ -66,8 +97,11 @@ def load_settings(path: Path | None) -> RuntimeSettings:
         values = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError) as error:
         raise SettingsError(f"cannot read settings: {error}") from error
-    if isinstance(values, dict) and "gpu" in values:
-        values = values | {"gpu": build(GpuSettings, values["gpu"])}
+    if isinstance(values, dict):
+        values = dict(values)
+        for name, kind in (("gpu", GpuSettings), ("speculation", SpeculationSettings)):
+            if name in values:
+                values[name] = build(kind, values[name])
     return build(RuntimeSettings, values)
 
 

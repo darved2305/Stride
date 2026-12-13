@@ -41,6 +41,24 @@ def test_invalid_row_count_leaves_the_cache_unchanged(backend, logit_rows):
     assert cache.committed_tokens == 0
 
 
+def test_small_batches_are_bitwise_identical_to_single_steps(backend):
+    rows = min(backend.identical_rows, 9)
+    stepwise, batched = backend.create_cache(40), backend.create_cache(40)
+    history = IDS * 2
+    backend.forward(history, stepwise)
+    backend.forward(history, batched)
+    ids = [7, 1, 63, 20, 20, 5, 41, 12, 9]
+    expected = np.stack([backend.forward([token], stepwise) for token in ids])
+    scored = np.concatenate(
+        [
+            backend.score(ids[start : start + rows], batched, len(ids[start : start + rows]))
+            for start in range(0, len(ids), rows)
+        ]
+    )
+    np.testing.assert_array_equal(scored, expected)
+    np.testing.assert_array_equal(backend.forward([3], batched), backend.forward([3], stepwise))
+
+
 def test_truncated_tokens_leave_no_trace(backend):
     cache = backend.create_cache(10)
     backend.forward(IDS[:4], cache)

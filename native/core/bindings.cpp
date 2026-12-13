@@ -172,7 +172,7 @@ void bind_metal(py::module_& module) {
                  };
                  const stride::metal::Tuning limits{
                      count("prompt_rows_per_submission"), count("attention_score_bytes"),
-                     count("decode_threads_per_head"), count("quantized_group"),
+                     count("decode_threads_per_head"), count("quantized_group"), count("direct_rows"),
                      tuning.attr("working_set_fraction").cast<double>()};
                  const py::gil_scoped_release release;
                  return std::make_unique<Model>(

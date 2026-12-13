@@ -6,6 +6,8 @@ import sys
 
 import pytest
 
+from stride import _native
+
 
 def command(manifest_path, *arguments):
     return [sys.executable, "-m", "stride.cli", "--manifest", str(manifest_path), *arguments]
@@ -120,3 +122,22 @@ def test_closed_pipe_ends_quietly(manifest_path):
         process.wait(timeout=30)
     assert process.returncode == 141
     assert errors == b""
+
+
+@pytest.mark.parametrize("backend", ["metal", "metal-int8"])
+@pytest.mark.parametrize("sampling", [(), ("--temperature", "0.7", "--top-p", "0.8")])
+def test_speculation_prints_the_same_answer(manifest_path, backend, sampling):
+    if not hasattr(_native, "MetalModel"):
+        pytest.skip("this build does not include Metal")
+    prompt = "Repeat: the red fox, the red fox, the red fox, the red"
+    arguments = ("--backend", backend, "--prompt", prompt, "--max-tokens", "60", *sampling)
+    plain, speculative = (
+        run(manifest_path, *arguments, *extra) for extra in ((), ("--speculate",))
+    )
+    assert plain.returncode == speculative.returncode == 0, speculative.stderr
+    assert plain.stdout == speculative.stdout
+
+
+def test_speculation_without_the_cache_is_invalid(manifest_path):
+    result = run(manifest_path, "--prompt", "A", "--speculate", "--no-cache")
+    assert result.returncode == 2

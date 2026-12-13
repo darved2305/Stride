@@ -31,7 +31,6 @@ kernel void project_rows_int8(device const stored* x [[buffer(0)]],
                               device const half* scales [[buffer(2)]],
                               device float* y [[buffer(3)]],
                               constant ProjectionShape& shape [[buffer(4)]],
-                              constant uint& rows [[buffer(5)]],
                               uint tile [[threadgroup_position_in_grid]],
                               uint group [[simdgroup_index_in_threadgroup]],
                               uint groups [[simdgroups_per_threadgroup]],
@@ -47,27 +46,27 @@ kernel void project_rows_int8(device const stored* x [[buffer(0)]],
     device const half* row_scales = scales + output * scales_per_row(inputs);
     device const packed_char4* weight_vectors =
         reinterpret_cast<device const packed_char4*>(weight_row);
-    float totals[MAX_QUANTIZED_ROWS];
-    for (uint row = 0; row < rows; ++row) {
+    float totals[MAX_DIRECT_ROWS];
+    for (uint row = 0; row < kScoredRows; ++row) {
         totals[row] = 0;
     }
     for (uint index = lane; index < vectors; index += lanes) {
-        const float4 values = float4(char4(weight_vectors[index])) *
-                              float(row_scales[index * 4 / QUANTIZED_GROUP]);
-        for (uint row = 0; row < rows; ++row) {
+        const vec<stored, 4> values = vec<stored, 4>(char4(weight_vectors[index])) *
+                                      stored(row_scales[index * 4 / QUANTIZED_GROUP]);
+        for (uint row = 0; row < kScoredRows; ++row) {
             device const packed_vec<stored, 4>* x_vectors =
                 reinterpret_cast<device const packed_vec<stored, 4>*>(x + row * inputs);
-            totals[row] += dot(values, float4(x_vectors[index]));
+            totals[row] += float(dot(values, vec<stored, 4>(x_vectors[index])));
         }
     }
     for (uint input = vectors * 4 + lane; input < inputs; input += lanes) {
         const float value =
             float(weight_row[input]) * float(row_scales[input / QUANTIZED_GROUP]);
-        for (uint row = 0; row < rows; ++row) {
+        for (uint row = 0; row < kScoredRows; ++row) {
             totals[row] += value * float(x[row * inputs + input]);
         }
     }
-    for (uint row = 0; row < rows; ++row) {
+    for (uint row = 0; row < kScoredRows; ++row) {
         const float total = simd_sum(totals[row]);
         if (lane == 0) {
             y[row * shape.outputs + output] = total;

@@ -1,27 +1,31 @@
-kernel void attend_last_token(device const float* q [[buffer(0)]],
-                              device const float* k [[buffer(1)]],
-                              device const stored* v [[buffer(2)]],
-                              device stored* output [[buffer(3)]],
-                              constant AttentionShape& shape [[buffer(4)]],
-                              threadgroup float* largest_scores [[threadgroup(0)]],
-                              threadgroup float* normalizers [[threadgroup(1)]],
-                              threadgroup float4* weighted_values [[threadgroup(2)]],
-                              uint query_head [[threadgroup_position_in_grid]],
-                              uint thread_index [[thread_index_in_threadgroup]],
-                              uint threads [[threads_per_threadgroup]],
-                              uint group [[simdgroup_index_in_threadgroup]],
-                              uint groups [[simdgroups_per_threadgroup]],
-                              uint lane [[thread_index_in_simdgroup]]) {
+kernel void attend_rows(device const float* q [[buffer(0)]],
+                        device const float* k [[buffer(1)]],
+                        device const stored* v [[buffer(2)]],
+                        device stored* output [[buffer(3)]],
+                        constant AttentionShape& shape [[buffer(4)]],
+                        threadgroup float* largest_scores [[threadgroup(0)]],
+                        threadgroup float* normalizers [[threadgroup(1)]],
+                        threadgroup float4* weighted_values [[threadgroup(2)]],
+                        uint2 position [[threadgroup_position_in_grid]],
+                        uint thread_index [[thread_index_in_threadgroup]],
+                        uint2 group_size [[threads_per_threadgroup]],
+                        uint group [[simdgroup_index_in_threadgroup]],
+                        uint groups [[simdgroups_per_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
     const uint width = HEAD_VECTORS * 4;
+    const uint threads = group_size.x;
+    const uint query_head = position.x;
+    const uint row = position.y;
+    const uint query_offset = (row * shape.query_heads + query_head) * width;
     const uint kv_head = query_head / (shape.query_heads / shape.kv_heads);
     const uint cache_offset = kv_head * shape.capacity_tokens * width;
     device const packed_float4* query =
-        reinterpret_cast<device const packed_float4*>(q + query_head * width);
+        reinterpret_cast<device const packed_float4*>(q + query_offset);
     device const packed_float4* keys =
         reinterpret_cast<device const packed_float4*>(k + cache_offset);
     device const packed_vec<stored, 4>* values =
         reinterpret_cast<device const packed_vec<stored, 4>*>(v + cache_offset);
-    const uint visible_keys = shape.cached_tokens + 1;
+    const uint visible_keys = shape.cached_tokens + row + 1;
     const float scale = rsqrt(float(width));
 
     float4 scaled_query[HEAD_VECTORS];
@@ -76,7 +80,7 @@ kernel void attend_last_token(device const float* q [[buffer(0)]],
             total += normalizers[part] * rescale;
             sum += weighted_values[part * HEAD_VECTORS + index] * rescale;
         }
-        reinterpret_cast<device packed_vec<stored, 4>*>(output + query_head * width)[index] =
+        reinterpret_cast<device packed_vec<stored, 4>*>(output + query_offset)[index] =
             packed_vec<stored, 4>(vec<stored, 4>(sum / total));
     }
 }

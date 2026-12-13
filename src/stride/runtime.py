@@ -27,6 +27,8 @@ class Cache(Protocol):
 
 
 class Backend(Protocol):
+    identical_rows: int
+
     def create_cache(self, capacity_tokens: int) -> Cache: ...
 
     def forward(self, ids: Sequence[int], cache: Cache) -> np.ndarray: ...
@@ -35,6 +37,8 @@ class Backend(Protocol):
 
 
 class NumpyBackend:
+    identical_rows = 1
+
     def __init__(self, spec: ModelSpec, weights: ModelWeights):
         self._spec = spec
         self._weights = weights
@@ -62,6 +66,7 @@ class CpuBackend:
         if kernels == "accelerate" and not self._native.accelerate_available():
             raise BackendError("this build does not include Accelerate, use cpu-scalar")
         self._spec = spec
+        self.identical_rows = spec.max_positions if kernels == "scalar" else 1
         self.model = self._native.Model(spec, weights, kernels)
 
     def create_cache(self, capacity_tokens: int):
@@ -78,6 +83,7 @@ class MetalBackend:
     def __init__(
         self, spec: ModelSpec, weights: ModelWeights, precision: str, settings: GpuSettings
     ):
+        self.identical_rows = settings.direct_rows
         native = import_native()
         if not hasattr(native, "MetalModel"):
             raise BackendError("this build does not include Metal")

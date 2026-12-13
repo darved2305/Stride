@@ -1,6 +1,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#pragma METAL fp contract(off)
+
+constant uint kScoredRows [[function_constant(0)]];
+
 struct ProjectionShape {
     uint inputs;
     uint outputs;

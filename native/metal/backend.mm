@@ -20,7 +20,7 @@ namespace stride::metal {
 namespace {
 
 constexpr std::size_t kMemoryAlignment = 16;
-constexpr std::size_t kMaxQuantizedRows = 8;
+constexpr std::size_t kMaxRowsPerKernel = 8;
 constexpr float kLargestInt8 = 127;
 constexpr std::uint32_t kEveryLayerFinite = std::numeric_limits<std::uint32_t>::max();
 
@@ -125,7 +125,7 @@ struct Model::State {
     void grow(id<MTLBuffer> __strong& buffer, std::size_t bytes) const;
     Tensor upload(const WeightTensor& weight) const;
     Tensor upload_matrix(const WeightTensor& weight) const;
-    id<MTLComputePipelineState> pipeline(NSString* name) const;
+    id<MTLComputePipelineState> pipeline(NSString* name, std::uint32_t scored_rows = 1) const;
     void prepare(std::size_t rows, std::size_t visible_tokens);
     void prepare_inputs(std::size_t rows);
     Tensor slot(std::size_t index, std::size_t rows, std::size_t columns) const;
@@ -143,13 +143,13 @@ struct Model::State {
     id<MTLComputePipelineState> silu_product;
     id<MTLComputePipelineState> add_residual;
     id<MTLComputePipelineState> rms_norm;
-    id<MTLComputePipelineState> project_row;
+    std::array<id<MTLComputePipelineState>, kMaxRowsPerKernel> project_rows;
     id<MTLComputePipelineState> embed_int8;
     id<MTLComputePipelineState> expand_int8;
-    id<MTLComputePipelineState> project_rows_int8;
+    std::array<id<MTLComputePipelineState>, kMaxRowsPerKernel> project_rows_int8;
     id<MTLComputePipelineState> rotate;
     id<MTLComputePipelineState> append_keys_and_values;
-    id<MTLComputePipelineState> attend_last_token;
+    id<MTLComputePipelineState> attend_rows;
     id<MTLComputePipelineState> split_queries;
     id<MTLComputePipelineState> causal_weights;
     id<MTLComputePipelineState> join_heads;
@@ -309,7 +309,7 @@ ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, Precision 
     lifetimes[kTotals] = {rows == 1 ? 0 : checked_product(rows, shape.query_heads), kAttend,
                           kAttend};
     lifetimes[kAttendedHeads] = {batched_channels, kAttend, kAttend};
-    if (precision == Precision::int8 && rows > kMaxQuantizedRows) {
+    if (precision == Precision::int8 && rows > tuning.direct_rows) {
         const std::size_t largest_matrix =
             checked_product(shape.channels, std::max(shape.channels, shape.intermediate_channels));
         lifetimes[kExpandedWeight] = {(largest_matrix + 1) / 2, kInputNorm, kFinal};
@@ -332,7 +332,7 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     }
     if (tuning.prompt_rows_per_submission == 0 || tuning.attention_score_bytes == 0 ||
         tuning.decode_threads_per_head == 0 || tuning.quantized_group == 0 ||
-        tuning.quantized_group % 4 != 0 || !(tuning.working_set_fraction > 0) ||
+        tuning.quantized_group % 4 != 0 || tuning.direct_rows == 0 || !(tuning.working_set_fraction > 0) ||
         tuning.working_set_fraction > 1) {
         throw std::invalid_argument("GPU tuning values are out of range");
     }
@@ -346,7 +346,7 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     options.preprocessorMacros = @{
         @"stored" : storage == Precision::float32 ? @"float" : @"half",
         @"QUANTIZED_GROUP" : @(tuning.quantized_group),
-        @"MAX_QUANTIZED_ROWS" : @(kMaxQuantizedRows),
+        @"MAX_DIRECT_ROWS" : @(kMaxRowsPerKernel),
         @"HEAD_VECTORS" : @(shape.head_width() / 4)
     };
     NSError* error = nil;
@@ -359,13 +359,15 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     silu_product = pipeline(@"silu_product");
     add_residual = pipeline(@"add_residual");
     rms_norm = pipeline(@"rms_norm");
-    project_row = pipeline(@"project_row");
     embed_int8 = pipeline(@"embed_int8");
     expand_int8 = pipeline(@"expand_int8");
-    project_rows_int8 = pipeline(@"project_rows_int8");
+    for (std::size_t index = 0; index < kMaxRowsPerKernel; ++index) {
+        project_rows[index] = pipeline(@"project_rows", narrow(index + 1));
+        project_rows_int8[index] = pipeline(@"project_rows_int8", narrow(index + 1));
+    }
     rotate = pipeline(@"rotate");
     append_keys_and_values = pipeline(@"append_keys_and_values");
-    attend_last_token = pipeline(@"attend_last_token");
+    attend_rows = pipeline(@"attend_rows");
     split_queries = pipeline(@"split_queries");
     causal_weights = pipeline(@"causal_weights");
     join_heads = pipeline(@"join_heads");
@@ -469,9 +471,14 @@ Tensor Model::State::upload_matrix(const WeightTensor& weight) const {
     return tensor;
 }
 
-id<MTLComputePipelineState> Model::State::pipeline(NSString* name) const {
+id<MTLComputePipelineState> Model::State::pipeline(NSString* name,
+                                                    std::uint32_t scored_rows) const {
     NSError* error = nil;
-    const id<MTLFunction> function = [library newFunctionWithName:name];
+    MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
+    [constants setConstantValue:&scored_rows type:MTLDataTypeUInt atIndex:0];
+    const id<MTLFunction> function = [library newFunctionWithName:name
+                                                   constantValues:constants
+                                                            error:&error];
     const id<MTLComputePipelineState> state =
         function == nil ? nil : [device newComputePipelineStateWithFunction:function error:&error];
     if (state == nil) {
@@ -553,8 +560,8 @@ std::unique_ptr<KeyValueCache> Model::create_cache(std::size_t capacity_tokens) 
 
 DeviceInfo Model::device_info() const {
     return {state_->device.name.UTF8String, state_->device.recommendedMaxWorkingSetSize,
-            state_->device.currentAllocatedSize, state_->attend_last_token.threadExecutionWidth,
-            state_->attend_last_token.maxTotalThreadsPerThreadgroup};
+            state_->device.currentAllocatedSize, state_->attend_rows.threadExecutionWidth,
+            state_->attend_rows.maxTotalThreadsPerThreadgroup};
 }
 
 namespace {
@@ -568,20 +575,6 @@ void encode_norm(const State& state, Submission& submission, const Tensor& x, co
     bind_value(encoder, static_cast<float>(state.shape.norm_epsilon), 4);
     const std::size_t threads = state.rms_norm.threadExecutionWidth;
     [encoder dispatchThreadgroups:MTLSizeMake(x.rows, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-}
-
-void encode_row_projection(Submission& submission, id<MTLComputePipelineState> pipeline,
-                           const Tensor& x, const Tensor& weight, const Tensor& y) {
-    const id<MTLComputeCommandEncoder> encoder = submission.compute(pipeline);
-    bind(encoder, {x, weight, y});
-    bind_value(encoder, ProjectionShape{narrow(weight.columns), narrow(weight.rows)}, 3);
-    const std::size_t threads =
-        group_threads(pipeline, pipeline.maxTotalThreadsPerThreadgroup, kMemoryAlignment);
-    const std::size_t outputs_per_group = threads / pipeline.threadExecutionWidth;
-    [encoder dispatchThreadgroups:MTLSizeMake((weight.rows + outputs_per_group - 1) /
-                                                  outputs_per_group,
-                                              1, 1)
             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
 }
 
@@ -624,22 +617,28 @@ void encode_multiplication(State& state, Submission& submission, MPSMatrix* left
 }
 
 template <typename State>
-void encode_quantized_rows(const State& state, Submission& submission, const Tensor& x,
+void encode_direct_rows(const State& state, Submission& submission, const Tensor& x,
                            const Tensor& weight, const Tensor& y) {
-    const id<MTLComputePipelineState> pipeline = state.project_rows_int8;
-    const std::size_t threads =
-        group_threads(pipeline, pipeline.maxTotalThreadsPerThreadgroup, kMemoryAlignment);
-    const std::size_t outputs_per_group = threads / pipeline.threadExecutionWidth;
-    for (std::size_t start = 0; start < x.rows; start += kMaxQuantizedRows) {
-        const std::size_t rows = std::min(kMaxQuantizedRows, x.rows - start);
+    for (std::size_t start = 0; start < x.rows; start += kMaxRowsPerKernel) {
+        const std::size_t rows = std::min(kMaxRowsPerKernel, x.rows - start);
+        const bool quantized = weight.scales != nil;
+        const id<MTLComputePipelineState> pipeline =
+            quantized ? state.project_rows_int8[rows - 1] : state.project_rows[rows - 1];
+        const std::size_t threads =
+            group_threads(pipeline, pipeline.maxTotalThreadsPerThreadgroup, kMemoryAlignment);
+        const std::size_t outputs_per_group = threads / pipeline.threadExecutionWidth;
         Tensor x_rows = x;
         x_rows.offset_bytes += start * x.columns * state.stored_element_bytes;
         Tensor y_rows = y;
         y_rows.offset_bytes += start * y.columns * sizeof(float);
         const id<MTLComputeCommandEncoder> encoder = submission.compute(pipeline);
-        bind(encoder, {x_rows, weight, {weight.scales, 0, 1, 1}, y_rows});
-        bind_value(encoder, ProjectionShape{narrow(weight.columns), narrow(weight.rows)}, 4);
-        bind_value(encoder, narrow(rows), 5);
+        if (quantized) {
+            bind(encoder, {x_rows, weight, {weight.scales, 0, 1, 1}, y_rows});
+        } else {
+            bind(encoder, {x_rows, weight, y_rows});
+        }
+        bind_value(encoder, ProjectionShape{narrow(weight.columns), narrow(weight.rows)},
+                   quantized ? 4 : 3);
         [encoder dispatchThreadgroups:MTLSizeMake((weight.rows + outputs_per_group - 1) /
                                                       outputs_per_group,
                                                   1, 1)
@@ -650,11 +649,13 @@ void encode_quantized_rows(const State& state, Submission& submission, const Ten
 template <typename State>
 void encode_projection(State& state, Submission& submission, const Tensor& x, const Tensor& weight,
                        const Tensor& y) {
+    const bool large_quantized_head =
+        weight.scales != nil && weight.rows == state.shape.vocabulary_rows;
+    if (x.rows <= state.tuning.direct_rows || large_quantized_head) {
+        encode_direct_rows(state, submission, x, weight, y);
+        return;
+    }
     if (weight.scales != nil) {
-        if (x.rows <= kMaxQuantizedRows || weight.rows == state.shape.vocabulary_rows) {
-            encode_quantized_rows(state, submission, x, weight, y);
-            return;
-        }
         const Tensor expanded = state.slot(kExpandedWeight, weight.rows, weight.columns);
         const id<MTLComputeCommandEncoder> encoder = submission.compute(state.expand_int8);
         bind(encoder, {weight, {weight.scales, 0, 1, 1}, expanded});
@@ -663,10 +664,6 @@ void encode_projection(State& state, Submission& submission, const Tensor& x, co
         encode_multiplication(state, submission, matrix(x, state.stored_element_bytes),
                               matrix(expanded, state.stored_element_bytes), true,
                               matrix(y, sizeof(float)));
-        return;
-    }
-    if (x.rows == 1) {
-        encode_row_projection(submission, state.project_row, x, weight, y);
         return;
     }
     encode_multiplication(state, submission, matrix(x, state.stored_element_bytes),
@@ -703,21 +700,21 @@ void encode_append(const State& state, Submission& submission, const Tensor& k, 
 }
 
 template <typename State>
-void encode_last_token_attention(const State& state, Submission& submission, const Tensor& q,
+void encode_direct_attention(const State& state, Submission& submission, const Tensor& q,
                                  const Tensor& keys, const Tensor& values, const Tensor& attended,
                                  const AttentionShape& shape) {
-    const id<MTLComputeCommandEncoder> encoder = submission.compute(state.attend_last_token);
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(state.attend_rows);
     bind(encoder, {q, keys, values, attended});
     bind_value(encoder, shape, 4);
     const std::size_t sum_bytes = shape.head_width * sizeof(float);
     const std::size_t threads =
-        group_threads(state.attend_last_token, state.tuning.decode_threads_per_head,
+        group_threads(state.attend_rows, state.tuning.decode_threads_per_head,
                       2 * kMemoryAlignment + sum_bytes);
-    const std::size_t groups = threads / state.attend_last_token.threadExecutionWidth;
+    const std::size_t groups = threads / state.attend_rows.threadExecutionWidth;
     [encoder setThreadgroupMemoryLength:groups * kMemoryAlignment atIndex:0];
     [encoder setThreadgroupMemoryLength:groups * kMemoryAlignment atIndex:1];
     [encoder setThreadgroupMemoryLength:groups * sum_bytes atIndex:2];
-    [encoder dispatchThreadgroups:MTLSizeMake(shape.query_heads, 1, 1)
+    [encoder dispatchThreadgroups:MTLSizeMake(shape.query_heads, q.rows, 1)
             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
 }
 
@@ -922,8 +919,8 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
                 encode_append(state, submission, k, v, keys, values, attention);
 
                 const Tensor attended = state.slot(kAttended, rows, channels);
-                if (rows == 1) {
-                    encode_last_token_attention(state, submission, q, keys, values, attended,
+                if (rows == 1 || ids.size() <= state.tuning.direct_rows) {
+                    encode_direct_attention(state, submission, q, keys, values, attended,
                                                 attention);
                 } else {
                     encode_batched_attention(state, submission, q, keys, values, attended,

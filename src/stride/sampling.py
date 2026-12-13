@@ -78,6 +78,20 @@ def penalize_repetition(logits: np.ndarray, seen_ids: Iterable[int], penalty: fl
     return penalized
 
 
+def adjusted_logits(
+    logits: np.ndarray, seen_ids: Iterable[int], settings: SamplingSettings
+) -> np.ndarray:
+    if settings.repetition_penalty == 1:
+        return logits
+    return penalize_repetition(logits, seen_ids, settings.repetition_penalty)
+
+
+def top_margin(logits: np.ndarray) -> float:
+    best = int(np.argmax(logits))
+    others = max(logits[:best].max(initial=-np.inf), logits[best + 1 :].max(initial=-np.inf))
+    return float(logits[best] - others)
+
+
 def filtered_distribution(
     logits: np.ndarray, settings: SamplingSettings
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -103,12 +117,44 @@ def choose_token(
         raise SamplingError("logits contain NaN or positive infinity")
     if np.isneginf(logits).all():
         raise SamplingError("no token is allowed")
-    if settings.repetition_penalty != 1:
-        logits = penalize_repetition(logits, seen_ids, settings.repetition_penalty)
+    logits = adjusted_logits(logits, seen_ids, settings)
     if settings.temperature == 0:
         return int(np.argmax(logits))
-    ids, probabilities = filtered_distribution(logits, settings)
-    cumulative = np.cumsum(probabilities)
-    cumulative /= cumulative[-1]
+    ids, cumulative = cumulative_distribution(logits, settings)
     draw = uniform(settings.seed, token_index)
     return int(ids[np.searchsorted(cumulative, draw, side="right")])
+
+
+def cumulative_distribution(
+    logits: np.ndarray, settings: SamplingSettings
+) -> tuple[np.ndarray, np.ndarray]:
+    ids, probabilities = filtered_distribution(logits, settings)
+    cumulative = np.cumsum(probabilities)
+    return ids, cumulative / cumulative[-1]
+
+
+def choice_is_clear(
+    logits: np.ndarray,
+    seen_ids: Iterable[int],
+    settings: SamplingSettings,
+    token_index: int,
+    margin: float,
+) -> bool:
+    logits = adjusted_logits(logits, seen_ids, settings)
+    if settings.temperature == 0:
+        return top_margin(logits) > margin
+    ids, cumulative = cumulative_distribution(logits, settings)
+    draw = uniform(settings.seed, token_index)
+    choice = int(np.searchsorted(cumulative, draw, side="right"))
+    largest_mass_shift = margin / (4 * settings.temperature)
+    if choice > 0 and (
+        draw - cumulative[choice - 1] <= largest_mass_shift
+        or logits[ids[choice - 1]] - logits[ids[choice]] <= margin
+    ):
+        return False
+    if choice == len(ids) - 1:
+        return len(ids) == 1
+    return bool(
+        cumulative[choice] - draw > largest_mass_shift
+        and logits[ids[choice]] - logits[ids[choice + 1]] > margin
+    )
