@@ -1,0 +1,114 @@
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+import numpy as np
+
+WORD_MASK = 0xFFFFFFFF
+PHILOX_ROUNDS = 10
+PHILOX_MULTIPLIERS = (0xD2511F53, 0xCD9E8D57)
+PHILOX_KEY_INCREMENTS = (0x9E3779B9, 0xBB67AE85)
+SAMPLING_ORDER = (
+    "unmapped_token_mask",
+    "repetition_penalty",
+    "temperature",
+    "top_k",
+    "min_p",
+    "top_p",
+    "inverse_cdf",
+)
+
+
+class SamplingError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class SamplingSettings:
+    temperature: float = 0.0
+    top_k: int = 0
+    min_p: float = 0.0
+    top_p: float = 1.0
+    repetition_penalty: float = 1.0
+    seed: int = 0
+
+    def __post_init__(self):
+        if not 0 <= self.temperature <= 2:
+            raise SamplingError("temperature must be between 0 and 2")
+        if self.top_k < 0:
+            raise SamplingError("top_k must be 0 (disabled) or positive")
+        if not 0 <= self.min_p <= 1:
+            raise SamplingError("min_p must be between 0 and 1")
+        if not 0 < self.top_p <= 1:
+            raise SamplingError("top_p must be greater than 0 and at most 1")
+        if not 0 < self.repetition_penalty <= 2:
+            raise SamplingError("repetition_penalty must be greater than 0 and at most 2")
+        if not 0 <= self.seed < 1 << 64:
+            raise SamplingError("seed must be an unsigned 64-bit integer")
+
+
+def philox4x32(
+    counter: tuple[int, int, int, int], key: tuple[int, int]
+) -> tuple[int, int, int, int]:
+    c0, c1, c2, c3 = counter
+    k0, k1 = key
+    for _ in range(PHILOX_ROUNDS):
+        product0 = PHILOX_MULTIPLIERS[0] * c0
+        product1 = PHILOX_MULTIPLIERS[1] * c2
+        c0, c1, c2, c3 = (
+            (product1 >> 32) ^ c1 ^ k0,
+            product1 & WORD_MASK,
+            (product0 >> 32) ^ c3 ^ k1,
+            product0 & WORD_MASK,
+        )
+        k0 = (k0 + PHILOX_KEY_INCREMENTS[0]) & WORD_MASK
+        k1 = (k1 + PHILOX_KEY_INCREMENTS[1]) & WORD_MASK
+    return c0, c1, c2, c3
+
+
+def uniform(seed: int, token_index: int) -> float:
+    words = philox4x32((token_index, 0, 0, 0), (seed & WORD_MASK, seed >> 32))
+    return (words[0] + 0.5) / 2**32
+
+
+def penalize_repetition(logits: np.ndarray, seen_ids: Iterable[int], penalty: float) -> np.ndarray:
+    seen = np.fromiter(seen_ids, dtype=np.int64)
+    penalized = logits.copy()
+    values = logits[seen]
+    penalized[seen] = np.where(values >= 0, values / penalty, values * penalty)
+    return penalized
+
+
+def filtered_distribution(
+    logits: np.ndarray, settings: SamplingSettings
+) -> tuple[np.ndarray, np.ndarray]:
+    ids = np.argsort(-logits, kind="stable")
+    if settings.top_k:
+        ids = ids[: settings.top_k]
+    scaled = logits[ids].astype(np.float64) / settings.temperature
+    probabilities = np.exp(scaled - scaled[0])
+    kept = np.count_nonzero(probabilities >= settings.min_p)
+    ids, probabilities = ids[:kept], probabilities[:kept]
+    probabilities /= probabilities.sum()
+    if settings.top_p < 1:
+        kept = int(np.searchsorted(np.cumsum(probabilities), settings.top_p)) + 1
+        ids, probabilities = ids[:kept], probabilities[:kept]
+        probabilities /= probabilities.sum()
+    return ids, probabilities
+
+
+def choose_token(
+    logits: np.ndarray, seen_ids: Iterable[int], settings: SamplingSettings, token_index: int
+) -> int:
+    if np.isnan(logits).any() or np.isposinf(logits).any():
+        raise SamplingError("logits contain NaN or positive infinity")
+    if np.isneginf(logits).all():
+        raise SamplingError("no token is allowed")
+    if settings.repetition_penalty != 1:
+        logits = penalize_repetition(logits, seen_ids, settings.repetition_penalty)
+    if settings.temperature == 0:
+        return int(np.argmax(logits))
+    ids, probabilities = filtered_distribution(logits, settings)
+    cumulative = np.cumsum(probabilities)
+    cumulative /= cumulative[-1]
+    draw = uniform(settings.seed, token_index)
+    return int(ids[np.searchsorted(cumulative, draw, side="right")])

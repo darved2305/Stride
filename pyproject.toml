@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "stride"
+version = "0.1.0"
+description = "An LLM inference engine built from scratch"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.2",
+    "tokenizers>=0.21",
+]
+
+[project.optional-dependencies]
+dev = [
+    "hypothesis>=6.120",
+    "pytest>=8.3",
+    "safetensors>=0.5",
+]
+
+[project.scripts]
+stride = "stride.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/stride"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--strict-markers"
