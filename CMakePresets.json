@@ -1,0 +1,36 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "tests",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "STRIDE_BUILD_PYTHON": "OFF",
+        "STRIDE_BUILD_TESTS": "ON",
+        "STRIDE_WARNINGS_AS_ERRORS": "ON"
+      }
+    },
+    {
+      "name": "debug",
+      "inherits": "tests",
+      "cacheVariables": {"CMAKE_BUILD_TYPE": "Debug", "STRIDE_POISON_RELEASED_MEMORY": "ON"}
+    },
+    {
+      "name": "release",
+      "inherits": "tests",
+      "cacheVariables": {"CMAKE_BUILD_TYPE": "Release"}
+    },
+    {
+      "name": "address",
+      "inherits": "debug",
+      "cacheVariables": {"STRIDE_SANITIZE": "address,undefined"}
+    },
+    {
+      "name": "thread",
+      "inherits": "debug",
+      "cacheVariables": {"STRIDE_SANITIZE": "thread"}
+    }
+  ]
+}

@@ -1,0 +1,159 @@
+#include <pybind11/functional.h>
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include <string>
+#include <utility>
+
+#include "stride/model.hpp"
+
+namespace py = pybind11;
+
+namespace {
+
+using FloatArray = py::array_t<float, py::array::c_style>;
+using IdArray = py::array_t<std::int64_t, py::array::c_style>;
+
+std::shared_ptr<const void> retain(const py::object& object) {
+    auto* retained = new py::object(object);
+    return {static_cast<const void*>(retained), [](const void* pointer) {
+                const py::gil_scoped_acquire acquire;
+                delete static_cast<const py::object*>(pointer);
+            }};
+}
+
+stride::WeightTensor bind_weight(const py::handle& value) {
+    if (!py::isinstance<FloatArray>(value)) {
+        throw py::type_error("weights must be C-contiguous float32 arrays");
+    }
+    const auto array = py::reinterpret_borrow<FloatArray>(value);
+    if (array.ndim() != 1 && array.ndim() != 2) {
+        throw std::invalid_argument("weights must have one or two dimensions");
+    }
+    const std::size_t rows = array.ndim() == 2 ? static_cast<std::size_t>(array.shape(0)) : 1;
+    const auto columns = static_cast<std::size_t>(array.shape(array.ndim() - 1));
+    return {retain(array), {array.data(), static_cast<std::size_t>(array.size())}, rows, columns};
+}
+
+stride::ModelWeights bind_weights(const py::object& weights) {
+    stride::ModelWeights bound{bind_weight(weights.attr("embedding")), {},
+                               bind_weight(weights.attr("final_norm"))};
+    for (const py::handle layer : weights.attr("layers")) {
+        const auto field = [&](const char* name) { return bind_weight(layer.attr(name)); };
+        bound.layers.push_back({field("input_norm"), field("q_weight"), field("q_bias"),
+                                field("k_weight"), field("k_bias"), field("v_weight"),
+                                field("v_bias"), field("o_weight"), field("post_attention_norm"),
+                                field("gate_weight"), field("up_weight"), field("down_weight")});
+    }
+    return bound;
+}
+
+stride::ModelShape bind_shape(const py::object& spec) {
+    const auto extent = [&](const char* name) { return spec.attr(name).cast<std::size_t>(); };
+    return {extent("layers"),          extent("channels"),
+            extent("intermediate_channels"), extent("query_heads"),
+            extent("kv_heads"),        extent("vocabulary_rows"),
+            extent("max_positions"),   spec.attr("norm_epsilon").cast<double>(),
+            spec.attr("rope_base").cast<double>()};
+}
+
+stride::cpu::Kernels parse_kernels(const std::string& name) {
+    if (name == "scalar") {
+        return stride::cpu::Kernels::scalar;
+    }
+    if (name == "accelerate") {
+        return stride::cpu::Kernels::accelerate;
+    }
+    throw std::invalid_argument("unknown kernels: " + name);
+}
+
+FloatArray copy_matrix(stride::ConstMatrix source) {
+    FloatArray copy({source.extent(0), source.extent(1)});
+    for (std::size_t row = 0; row < source.extent(0); ++row) {
+        std::copy_n(source.row(row), source.extent(1),
+                    copy.mutable_data(static_cast<py::ssize_t>(row), 0));
+    }
+    return copy;
+}
+
+FloatArray forward(stride::Model& model, const IdArray& ids, stride::KeyValueCache& cache,
+                   const py::object& record) {
+    if (ids.ndim() != 1) {
+        throw std::invalid_argument("token IDs must be one-dimensional");
+    }
+    const std::vector<std::int64_t> owned_ids(ids.data(), ids.data() + ids.size());
+    stride::Recorder recorder;
+    if (!record.is_none()) {
+        recorder = [&record](std::string_view name, stride::ConstMatrix activation) {
+            const py::gil_scoped_acquire acquire;
+            record(py::str(name.data(), name.size()), copy_matrix(activation));
+        };
+    }
+    std::vector<float> logits;
+    {
+        const py::gil_scoped_release release;
+        logits = model.forward(owned_ids, cache, recorder);
+    }
+    return FloatArray(static_cast<py::ssize_t>(logits.size()), logits.data());
+}
+
+void project(const std::string& kernels, const FloatArray& x, const FloatArray& weight,
+             FloatArray y) {
+    if (x.ndim() != 2 || weight.ndim() != 2 || y.ndim() != 2) {
+        throw std::invalid_argument("projection arrays must be two-dimensional");
+    }
+    const auto extent = [](const FloatArray& array, int axis) {
+        return static_cast<std::size_t>(array.shape(axis));
+    };
+    const auto input = [&](const FloatArray& array) {
+        return stride::ConstMatrix({array.data(), static_cast<std::size_t>(array.size())},
+                                   {extent(array, 0), extent(array, 1)});
+    };
+    stride::cpu::project(parse_kernels(kernels), input(x), input(weight), {},
+                         stride::Matrix({y.mutable_data(), static_cast<std::size_t>(y.size())},
+                                        {extent(y, 0), extent(y, 1)}));
+}
+
+}
+
+PYBIND11_MODULE(_native, module) {
+    py::register_exception_translator([](std::exception_ptr pointer) {
+        try {
+            if (pointer) {
+                std::rethrow_exception(pointer);
+            }
+        } catch (const stride::NonfiniteActivation& error) {
+            PyErr_SetString(PyExc_FloatingPointError, error.what());
+        }
+    });
+    module.def("accelerate_available", &stride::cpu::accelerate_available);
+    module.def("project", &project, py::arg("kernels"), py::arg("x").noconvert(),
+               py::arg("weight").noconvert(), py::arg("y").noconvert());
+
+    py::class_<stride::KeyValueCache>(module, "KeyValueCache")
+        .def(py::init([](const py::object& spec, std::size_t capacity_tokens) {
+                 return std::make_unique<stride::KeyValueCache>(bind_shape(spec), capacity_tokens);
+             }),
+             py::arg("spec"), py::arg("capacity_tokens"))
+        .def_property_readonly("committed_tokens", &stride::KeyValueCache::committed_tokens)
+        .def_property_readonly("capacity_tokens", &stride::KeyValueCache::capacity_tokens)
+        .def_property_readonly("storage_bytes", &stride::KeyValueCache::storage_bytes);
+
+    py::class_<stride::ArenaUsage>(module, "ArenaUsage")
+        .def_readonly("capacity_bytes", &stride::ArenaUsage::capacity_bytes)
+        .def_readonly("planned_bytes", &stride::ArenaUsage::planned_bytes)
+        .def_readonly("peak_live_bytes", &stride::ArenaUsage::peak_live_bytes)
+        .def_readonly("allocations", &stride::ArenaUsage::allocations);
+
+    py::class_<stride::Model>(module, "Model")
+        .def(py::init([](const py::object& spec, const py::object& weights,
+                         const std::string& kernels) {
+                 return std::make_unique<stride::Model>(bind_shape(spec), bind_weights(weights),
+                                                        parse_kernels(kernels));
+             }),
+             py::arg("spec"), py::arg("weights"), py::arg("kernels"))
+        .def("forward", &forward, py::arg("ids").noconvert(), py::arg("cache"),
+             py::arg("record") = py::none())
+        .def("arena_usage", &stride::Model::arena_usage);
+}

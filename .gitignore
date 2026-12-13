@@ -6,4 +6,5 @@ __pycache__/
 .hypothesis/
 *.egg-info/
 dist/
+build/
 *.safetensors
