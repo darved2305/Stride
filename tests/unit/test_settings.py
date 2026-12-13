@@ -44,6 +44,7 @@ def test_missing_values_use_defaults(tmp_path):
         '{"gpu": []}',
         '{"gpu": {"unknown": 1}}',
         '{"gpu": {"prompt_rows_per_submission": -1}}',
+        '{"gpu": {"quantized_group": 6}}',
         '{"gpu": {"working_set_fraction": 1.5}}',
         '{"gpu": {"working_set_fraction": NaN}}',
         '{"gpu": {"working_set_fraction": "1"}}',

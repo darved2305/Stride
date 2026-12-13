@@ -10,9 +10,9 @@ from stride.reference import model as reference_model
 from stride.reference.kv import KeyValueCache
 from stride.settings import GpuSettings
 
-BACKENDS = ("cpu", "cpu-scalar", "metal", "metal-fp32", "numpy")
+BACKENDS = ("cpu", "cpu-scalar", "metal", "metal-fp32", "metal-int8", "numpy")
 CPU_KERNELS = {"cpu": "accelerate", "cpu-scalar": "scalar"}
-METAL_PRECISIONS = {"metal": "float16", "metal-fp32": "float32"}
+METAL_PRECISIONS = {"metal": "float16", "metal-fp32": "float32", "metal-int8": "int8"}
 
 
 class BackendError(RuntimeError):
@@ -23,11 +23,15 @@ class Cache(Protocol):
     @property
     def committed_tokens(self) -> int: ...
 
+    def truncate(self, tokens: int) -> None: ...
+
 
 class Backend(Protocol):
     def create_cache(self, capacity_tokens: int) -> Cache: ...
 
     def forward(self, ids: Sequence[int], cache: Cache) -> np.ndarray: ...
+
+    def score(self, ids: Sequence[int], cache: Cache, logit_rows: int) -> np.ndarray: ...
 
 
 class NumpyBackend:
@@ -40,6 +44,9 @@ class NumpyBackend:
 
     def forward(self, ids: Sequence[int], cache: KeyValueCache) -> np.ndarray:
         return reference_model.forward(self._spec, self._weights, ids, cache)
+
+    def score(self, ids: Sequence[int], cache: KeyValueCache, logit_rows: int) -> np.ndarray:
+        return reference_model.score(self._spec, self._weights, ids, logit_rows, cache)
 
 
 def import_native():
@@ -63,6 +70,9 @@ class CpuBackend:
     def forward(self, ids: Sequence[int], cache) -> np.ndarray:
         return self.model.forward(np.asarray(ids, dtype=np.int64), cache)
 
+    def score(self, ids: Sequence[int], cache, logit_rows: int) -> np.ndarray:
+        return self.model.score(np.asarray(ids, dtype=np.int64), cache, None, logit_rows)
+
 
 class MetalBackend:
     def __init__(
@@ -81,6 +91,9 @@ class MetalBackend:
 
     def forward(self, ids: Sequence[int], cache) -> np.ndarray:
         return self.model.forward(np.asarray(ids, dtype=np.int64), cache)
+
+    def score(self, ids: Sequence[int], cache, logit_rows: int) -> np.ndarray:
+        return self.model.score(np.asarray(ids, dtype=np.int64), cache, None, logit_rows)
 
 
 def open_backend(

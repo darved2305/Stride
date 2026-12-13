@@ -37,7 +37,7 @@ if(APPLE)
     target_link_libraries(stride_core PRIVATE "-framework Accelerate")
 
     enable_language(OBJCXX)
-    set(shader_files common reductions elementwise cache attention)
+    set(shader_files common reductions elementwise quantized cache attention)
     set(STRIDE_SHADER_SOURCE "")
     foreach(shader_file IN LISTS shader_files)
         set(shader_path "${CMAKE_CURRENT_SOURCE_DIR}/native/metal/${shader_file}.metal")

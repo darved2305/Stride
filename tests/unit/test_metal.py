@@ -197,3 +197,43 @@ def test_concurrent_sequences_do_not_mix(backend, precision):
     with ThreadPoolExecutor(6) as pool:
         for actual, reference in zip(pool.map(stepwise, prompts), expected, strict=True):
             assert_close(actual, reference, precision)
+
+
+def quantized(weight, group):
+    rows, columns = weight.shape
+    padded = np.pad(weight, ((0, 0), (0, -columns % group))).reshape(rows, -1, group)
+    scales = (np.abs(padded).max(axis=-1, keepdims=True) / 127).astype(np.float16)
+    scales = np.where(scales == 0, 1, scales).astype(np.float32)
+    codes = np.clip(np.rint(padded / scales), -127, 127)
+    return (codes * scales).reshape(rows, -1)[:, :columns].astype(np.float32).copy()
+
+
+@pytest.mark.parametrize("group", [4, 8, 12, 64, 1000])
+def test_int8_matches_explicitly_quantized_weights(toy_spec, toy_weights, group):
+    zeroed = toy_weights.layers[0].up_weight.copy()
+    zeroed[3] = 0
+    layers = (dataclasses.replace(toy_weights.layers[0], up_weight=zeroed), toy_weights.layers[1])
+    weights = dataclasses.replace(toy_weights, layers=layers)
+    matrices = [field.name for field in dataclasses.fields(layers[0]) if "weight" in field.name]
+    expected_weights = dataclasses.replace(
+        weights,
+        embedding=quantized(weights.embedding, group),
+        layers=tuple(
+            dataclasses.replace(
+                layer, **{name: quantized(getattr(layer, name), group) for name in matrices}
+            )
+            for layer in layers
+        ),
+    )
+    ids = np.random.default_rng(3).integers(0, 64, 40)
+    exact = open_backend("numpy", toy_spec, expected_weights)
+    half = open_backend("metal", toy_spec, expected_weights)
+    backend = open_backend("metal-int8", toy_spec, weights, GpuSettings(quantized_group=group))
+
+    def normalized_rms(candidate, rows):
+        expected = exact.score(ids[:rows], exact.create_cache(40), rows)
+        actual = candidate.score(ids[:rows], candidate.create_cache(40), rows)
+        return np.sqrt(np.mean((actual - expected) ** 2) / np.mean(expected**2))
+
+    for rows in (1, 2, 8, 9, 40):
+        assert normalized_rms(backend, rows) <= 2 * normalized_rms(half, rows), rows

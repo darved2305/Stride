@@ -36,6 +36,11 @@ class KeyValueCache:
         values[:, self.committed_tokens : end] = v
         return keys[:, :end], values[:, :end]
 
+    def truncate(self, tokens: int) -> None:
+        if not 0 <= tokens <= self.committed_tokens:
+            raise ValueError(f"cannot keep {tokens} of {self.committed_tokens} cached tokens")
+        self.committed_tokens = tokens
+
     def commit(self, rows: int) -> None:
         self.require_capacity(rows)
         self.committed_tokens += rows

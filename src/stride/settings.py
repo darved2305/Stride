@@ -20,13 +20,21 @@ class GpuSettings:
     prompt_rows_per_submission: int = 512
     attention_score_bytes: int = 8 << 20
     decode_threads_per_head: int = 128
+    quantized_group: int = 128
     working_set_fraction: float = 0.75
 
     def __post_init__(self):
         require_positive_integers(
             self,
-            ("prompt_rows_per_submission", "attention_score_bytes", "decode_threads_per_head"),
+            (
+                "prompt_rows_per_submission",
+                "attention_score_bytes",
+                "decode_threads_per_head",
+                "quantized_group",
+            ),
         )
+        if self.quantized_group % 4:
+            raise SettingsError("quantized_group must be a multiple of 4")
         fraction = self.working_set_fraction
         if type(fraction) not in (int, float) or not 0 < fraction <= 1:
             raise SettingsError("working_set_fraction must be greater than 0 and at most 1")

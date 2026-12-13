@@ -13,12 +13,13 @@
 
 namespace stride::metal {
 
-enum class Precision { float16, float32 };
+enum class Precision { float16, float32, int8 };
 
 struct Tuning {
     std::size_t prompt_rows_per_submission;
     std::size_t attention_score_bytes;
     std::size_t decode_threads_per_head;
+    std::size_t quantized_group;
     double working_set_fraction;
 };
 
@@ -38,6 +39,7 @@ public:
 
     std::size_t committed_tokens() const { return committed_tokens_; }
     std::size_t capacity_tokens() const { return capacity_tokens_; }
+    void truncate(std::size_t tokens);
     std::size_t storage_bytes() const;
 
 private:
@@ -62,7 +64,7 @@ public:
 
     std::unique_ptr<KeyValueCache> create_cache(std::size_t capacity_tokens);
     std::vector<float> forward(std::span<const std::int64_t> ids, KeyValueCache& cache,
-                               const Recorder& record);
+                               const Recorder& record, std::size_t logit_rows = 1);
     DeviceInfo device_info() const;
 
 private:

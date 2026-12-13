@@ -175,6 +175,21 @@ def test_metal_logits_match_the_oracle(spec, weights, cases, backend_name, max_n
             pending = [token]
 
 
+def test_int8_choices_agree_with_the_oracle(spec, weights, cases):
+    if not hasattr(_native, "MetalModel"):
+        pytest.skip("this build does not include Metal")
+    backend = open_backend("metal-int8", spec, weights)
+    agreed = total = 0
+    for name, case in cases.items():
+        history = np.concatenate((case["ids"], case["generated_ids"][:-1]))
+        steps = len(case["generated_ids"])
+        logits = backend.score(history, backend.create_cache(len(history)), steps)
+        assert np.isfinite(logits).all(), name
+        agreed += int(np.sum(np.argmax(logits, axis=-1) == case["generated_ids"]))
+        total += steps
+    assert agreed / total >= 0.95
+
+
 @pytest.mark.parametrize("backend_name", ["cpu", "metal-fp32", "numpy"])
 def test_generation_matches_the_oracle(spec, weights, codec, cases, backend_name):
     if backend_name.startswith("metal") and not hasattr(_native, "MetalModel"):

@@ -87,6 +87,14 @@ KeyValueCache::KeyValueCache(const ModelShape& shape, std::size_t capacity_token
                                       capacity_tokens));
 }
 
+void KeyValueCache::truncate(std::size_t tokens) {
+    const std::scoped_lock lock(in_use_);
+    if (tokens > committed_tokens_) {
+        throw std::invalid_argument("cannot keep more tokens than the cache holds");
+    }
+    committed_tokens_ = tokens;
+}
+
 Matrix KeyValueCache::head_storage(std::size_t layer, std::size_t kind, std::size_t head,
                                    std::size_t tokens) {
     const std::size_t head_elements = capacity_tokens_ * shape_.head_width();
@@ -223,11 +231,14 @@ void Model::run_layer(std::size_t layer, std::size_t rows, KeyValueCache& cache,
 }
 
 std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCache& cache,
-                                  const Recorder& record) {
+                                  const Recorder& record, std::size_t logit_rows) {
     const std::scoped_lock lock(arena_in_use_, cache.in_use_);
     const std::size_t rows = ids.size();
     if (rows == 0) {
         throw std::invalid_argument("token IDs must not be empty");
+    }
+    if (logit_rows == 0 || logit_rows > rows) {
+        throw std::invalid_argument("cannot score more rows than tokens");
     }
     if (cache.shape_ != shape_) {
         throw std::invalid_argument("cache belongs to a different model shape");
@@ -260,17 +271,17 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
         run_layer(layer, rows, cache, record);
     }
 
-    std::vector<float> last_row(channels);
-    const Matrix normalized(last_row, {1, channels});
-    cpu::rms_norm(hidden.slice(0, rows - 1, 1), weights_.final_norm.vector(), shape_.norm_epsilon,
+    std::vector<float> last_rows(checked_product(logit_rows, channels));
+    const Matrix normalized(last_rows, {logit_rows, channels});
+    cpu::rms_norm(hidden.slice(0, rows - logit_rows, logit_rows), weights_.final_norm.vector(), shape_.norm_epsilon,
                   normalized);
     arena_.finish_step(kFinalNorm);
     if (record) {
         record("final_norm", normalized);
     }
-    std::vector<float> logits(shape_.vocabulary_rows);
+    std::vector<float> logits(checked_product(logit_rows, shape_.vocabulary_rows));
     cpu::project(kernels_, normalized, weights_.embedding.matrix(), {},
-                 Matrix(logits, {1, shape_.vocabulary_rows}));
+                 Matrix(logits, {logit_rows, shape_.vocabulary_rows}));
     cache.committed_tokens_ += rows;
     return logits;
 }

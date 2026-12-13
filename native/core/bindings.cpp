@@ -82,7 +82,8 @@ FloatArray copy_matrix(stride::ConstMatrix source) {
 }
 
 template <typename Model, typename Cache>
-FloatArray forward(Model& model, const IdArray& ids, Cache& cache, const py::object& record) {
+FloatArray score(Model& model, const IdArray& ids, Cache& cache, const py::object& record,
+                 std::size_t logit_rows) {
     if (ids.ndim() != 1) {
         throw std::invalid_argument("token IDs must be one-dimensional");
     }
@@ -97,9 +98,17 @@ FloatArray forward(Model& model, const IdArray& ids, Cache& cache, const py::obj
     std::vector<float> logits;
     {
         const py::gil_scoped_release release;
-        logits = model.forward(owned_ids, cache, recorder);
+        logits = model.forward(owned_ids, cache, recorder, logit_rows);
     }
-    return FloatArray(static_cast<py::ssize_t>(logits.size()), logits.data());
+    const std::array<py::ssize_t, 2> shape{
+        static_cast<py::ssize_t>(logit_rows),
+        static_cast<py::ssize_t>(logits.size() / logit_rows)};
+    return FloatArray(shape, logits.data());
+}
+
+template <typename Model, typename Cache>
+py::object forward(Model& model, const IdArray& ids, Cache& cache, const py::object& record) {
+    return score<Model, Cache>(model, ids, cache, record, 1)[py::int_(0)];
 }
 
 void project(const std::string& kernels, const FloatArray& x, const FloatArray& weight,
@@ -121,6 +130,19 @@ void project(const std::string& kernels, const FloatArray& x, const FloatArray& 
 
 
 #ifdef STRIDE_USE_METAL
+stride::metal::Precision parse_precision(const std::string& name) {
+    if (name == "float16") {
+        return stride::metal::Precision::float16;
+    }
+    if (name == "float32") {
+        return stride::metal::Precision::float32;
+    }
+    if (name == "int8") {
+        return stride::metal::Precision::int8;
+    }
+    throw std::invalid_argument("unknown precision: " + name);
+}
+
 void bind_metal(py::module_& module) {
     using stride::metal::DeviceInfo;
     using stride::metal::KeyValueCache;
@@ -135,6 +157,7 @@ void bind_metal(py::module_& module) {
         .def_readonly("max_threads_per_threadgroup", &DeviceInfo::max_threads_per_threadgroup);
 
     py::class_<KeyValueCache>(module, "MetalKeyValueCache")
+        .def("truncate", &KeyValueCache::truncate, py::arg("tokens"))
         .def_property_readonly("committed_tokens", &KeyValueCache::committed_tokens)
         .def_property_readonly("capacity_tokens", &KeyValueCache::capacity_tokens)
         .def_property_readonly("storage_bytes", &KeyValueCache::storage_bytes);
@@ -142,9 +165,6 @@ void bind_metal(py::module_& module) {
     py::class_<Model>(module, "MetalModel")
         .def(py::init([](const py::object& spec, const py::object& weights,
                          const std::string& precision, const py::object& tuning) {
-                 if (precision != "float16" && precision != "float32") {
-                     throw std::invalid_argument("unknown precision: " + precision);
-                 }
                  const stride::ModelShape shape = bind_shape(spec);
                  const stride::ModelWeights bound = bind_weights(weights);
                  const auto count = [&](const char* name) {
@@ -152,11 +172,11 @@ void bind_metal(py::module_& module) {
                  };
                  const stride::metal::Tuning limits{
                      count("prompt_rows_per_submission"), count("attention_score_bytes"),
-                     count("decode_threads_per_head"),
+                     count("decode_threads_per_head"), count("quantized_group"),
                      tuning.attr("working_set_fraction").cast<double>()};
                  const py::gil_scoped_release release;
                  return std::make_unique<Model>(
-                     shape, bound, precision == "float16" ? Precision::float16 : Precision::float32,
+                     shape, bound, parse_precision(precision),
                      limits);
              }),
              py::arg("spec"), py::arg("weights"), py::arg("precision"), py::arg("tuning"))
@@ -164,6 +184,8 @@ void bind_metal(py::module_& module) {
              py::keep_alive<0, 1>())
         .def("forward", &forward<Model, KeyValueCache>, py::arg("ids").noconvert(),
              py::arg("cache"), py::arg("record") = py::none())
+        .def("score", &score<Model, KeyValueCache>, py::arg("ids").noconvert(), py::arg("cache"),
+             py::arg("record"), py::arg("logit_rows"))
         .def("device_info", &Model::device_info);
 }
 #endif
@@ -189,6 +211,7 @@ PYBIND11_MODULE(_native, module) {
                  return std::make_unique<stride::KeyValueCache>(bind_shape(spec), capacity_tokens);
              }),
              py::arg("spec"), py::arg("capacity_tokens"))
+        .def("truncate", &stride::KeyValueCache::truncate, py::arg("tokens"))
         .def_property_readonly("committed_tokens", &stride::KeyValueCache::committed_tokens)
         .def_property_readonly("capacity_tokens", &stride::KeyValueCache::capacity_tokens)
         .def_property_readonly("storage_bytes", &stride::KeyValueCache::storage_bytes);
@@ -208,6 +231,8 @@ PYBIND11_MODULE(_native, module) {
              py::arg("spec"), py::arg("weights"), py::arg("kernels"))
         .def("forward", &forward<stride::Model, stride::KeyValueCache>, py::arg("ids").noconvert(), py::arg("cache"),
              py::arg("record") = py::none())
+        .def("score", &score<stride::Model, stride::KeyValueCache>, py::arg("ids").noconvert(),
+             py::arg("cache"), py::arg("record"), py::arg("logit_rows"))
         .def("arena_usage", &stride::Model::arena_usage);
 
 #ifdef STRIDE_USE_METAL

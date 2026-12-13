@@ -20,6 +20,8 @@ namespace stride::metal {
 namespace {
 
 constexpr std::size_t kMemoryAlignment = 16;
+constexpr std::size_t kMaxQuantizedRows = 8;
+constexpr float kLargestInt8 = 127;
 constexpr std::uint32_t kEveryLayerFinite = std::numeric_limits<std::uint32_t>::max();
 
 struct ProjectionShape {
@@ -37,7 +39,6 @@ struct AttentionShape {
 
 enum Slot : std::size_t {
     kHidden,
-    kLogits,
     kNormalized,
     kQ,
     kK,
@@ -54,6 +55,7 @@ enum Slot : std::size_t {
     kWeights,
     kTotals,
     kAttendedHeads,
+    kExpandedWeight,
     kSlotCount,
 };
 
@@ -88,6 +90,7 @@ struct Tensor {
     std::size_t offset_bytes;
     std::size_t rows;
     std::size_t columns;
+    id<MTLBuffer> scales = nil;
 };
 
 struct LayerBuffers {
@@ -121,6 +124,7 @@ struct Model::State {
     id<MTLBuffer> allocate(std::size_t bytes) const;
     void grow(id<MTLBuffer> __strong& buffer, std::size_t bytes) const;
     Tensor upload(const WeightTensor& weight) const;
+    Tensor upload_matrix(const WeightTensor& weight) const;
     id<MTLComputePipelineState> pipeline(NSString* name) const;
     void prepare(std::size_t rows, std::size_t visible_tokens);
     void prepare_inputs(std::size_t rows);
@@ -129,6 +133,7 @@ struct Model::State {
 
     ModelShape shape;
     Tuning tuning;
+    Precision precision;
     std::size_t stored_element_bytes;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -139,6 +144,9 @@ struct Model::State {
     id<MTLComputePipelineState> add_residual;
     id<MTLComputePipelineState> rms_norm;
     id<MTLComputePipelineState> project_row;
+    id<MTLComputePipelineState> embed_int8;
+    id<MTLComputePipelineState> expand_int8;
+    id<MTLComputePipelineState> project_rows_int8;
     id<MTLComputePipelineState> rotate;
     id<MTLComputePipelineState> append_keys_and_values;
     id<MTLComputePipelineState> attend_last_token;
@@ -151,6 +159,7 @@ struct Model::State {
     ArenaPlan plan;
     id<MTLBuffer> scratch;
     id<MTLBuffer> inputs;
+    id<MTLBuffer> outputs;
     std::map<std::array<std::size_t, 4>, MPSMatrixMultiplication*> multiplications;
     std::mutex in_use;
 };
@@ -270,8 +279,8 @@ std::size_t heads_per_tile(const ModelShape& shape, const Tuning& tuning, std::s
                                    shape.query_heads / shape.kv_heads);
 }
 
-ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, std::size_t rows,
-                       std::size_t visible_tokens) {
+ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, Precision precision,
+                       std::size_t rows, std::size_t visible_tokens) {
     const std::size_t channels = checked_product(rows, shape.channels);
     const std::size_t kv_channels = checked_product(rows, shape.kv_channels());
     const std::size_t intermediate =
@@ -283,7 +292,6 @@ ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, std::size_
                                     visible_tokens);
     std::vector<Lifetime> lifetimes(kSlotCount);
     lifetimes[kHidden] = {channels, kInputNorm, kFinal};
-    lifetimes[kLogits] = {shape.vocabulary_rows, kInputNorm, kFinal};
     lifetimes[kNormalized] = {channels, kInputNorm, kProjectQkv};
     lifetimes[kQ] = {channels, kProjectQkv, kAttend};
     lifetimes[kK] = {kv_channels, kProjectQkv, kAppend};
@@ -301,6 +309,11 @@ ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, std::size_
     lifetimes[kTotals] = {rows == 1 ? 0 : checked_product(rows, shape.query_heads), kAttend,
                           kAttend};
     lifetimes[kAttendedHeads] = {batched_channels, kAttend, kAttend};
+    if (precision == Precision::int8 && rows > kMaxQuantizedRows) {
+        const std::size_t largest_matrix =
+            checked_product(shape.channels, std::max(shape.channels, shape.intermediate_channels));
+        lifetimes[kExpandedWeight] = {(largest_matrix + 1) / 2, kInputNorm, kFinal};
+    }
     return plan_arena(lifetimes);
 }
 
@@ -310,14 +323,16 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
                     const Tuning& limits)
     : shape(model_shape),
       tuning(limits),
-      stored_element_bytes(storage == Precision::float16 ? 2 : 4) {
+      precision(storage),
+      stored_element_bytes(storage == Precision::float32 ? 4 : 2) {
     shape.validate();
     weights.validate(shape);
     if (shape.head_width() % 4 != 0) {
         throw std::invalid_argument("Metal attention needs a head width divisible by 4");
     }
     if (tuning.prompt_rows_per_submission == 0 || tuning.attention_score_bytes == 0 ||
-        tuning.decode_threads_per_head == 0 || !(tuning.working_set_fraction > 0) ||
+        tuning.decode_threads_per_head == 0 || tuning.quantized_group == 0 ||
+        tuning.quantized_group % 4 != 0 || !(tuning.working_set_fraction > 0) ||
         tuning.working_set_fraction > 1) {
         throw std::invalid_argument("GPU tuning values are out of range");
     }
@@ -329,7 +344,9 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     MTLCompileOptions* options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
     options.preprocessorMacros = @{
-        @"stored" : storage == Precision::float16 ? @"half" : @"float",
+        @"stored" : storage == Precision::float32 ? @"float" : @"half",
+        @"QUANTIZED_GROUP" : @(tuning.quantized_group),
+        @"MAX_QUANTIZED_ROWS" : @(kMaxQuantizedRows),
         @"HEAD_VECTORS" : @(shape.head_width() / 4)
     };
     NSError* error = nil;
@@ -343,6 +360,9 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     add_residual = pipeline(@"add_residual");
     rms_norm = pipeline(@"rms_norm");
     project_row = pipeline(@"project_row");
+    embed_int8 = pipeline(@"embed_int8");
+    expand_int8 = pipeline(@"expand_int8");
+    project_rows_int8 = pipeline(@"project_rows_int8");
     rotate = pipeline(@"rotate");
     append_keys_and_values = pipeline(@"append_keys_and_values");
     attend_last_token = pipeline(@"attend_last_token");
@@ -351,21 +371,21 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     join_heads = pipeline(@"join_heads");
 
     const std::size_t weight_bytes = checked_product(
-        stored_element_bytes,
+        storage == Precision::int8 ? 1 : stored_element_bytes,
         shape.vocabulary_rows * shape.channels +
             shape.layers * (2 * shape.channels * (shape.channels + shape.kv_channels()) +
                             3 * shape.channels * shape.intermediate_channels));
     if (static_cast<double>(weight_bytes) > working_set_budget()) {
         throw std::runtime_error("model weights exceed the safe GPU memory budget");
     }
-    embedding = upload(weights.embedding);
+    embedding = upload_matrix(weights.embedding);
     final_norm = upload(weights.final_norm);
     for (const LayerWeights& layer : weights.layers) {
-        layers.push_back({upload(layer.input_norm), upload(layer.q_weight), upload(layer.q_bias),
-                          upload(layer.k_weight), upload(layer.k_bias), upload(layer.v_weight),
-                          upload(layer.v_bias), upload(layer.o_weight),
-                          upload(layer.post_attention_norm), upload(layer.gate_weight),
-                          upload(layer.up_weight), upload(layer.down_weight)});
+        layers.push_back({upload(layer.input_norm), upload_matrix(layer.q_weight), upload(layer.q_bias),
+                          upload_matrix(layer.k_weight), upload(layer.k_bias), upload_matrix(layer.v_weight),
+                          upload(layer.v_bias), upload_matrix(layer.o_weight),
+                          upload(layer.post_attention_norm), upload_matrix(layer.gate_weight),
+                          upload_matrix(layer.up_weight), upload_matrix(layer.down_weight)});
     }
 }
 
@@ -406,6 +426,49 @@ Tensor Model::State::upload(const WeightTensor& weight) const {
     return tensor;
 }
 
+Tensor Model::State::upload_matrix(const WeightTensor& weight) const {
+    if (precision != Precision::int8) {
+        return upload(weight);
+    }
+    const ConstMatrix source = weight.matrix();
+    const std::size_t rows = source.extent(0);
+    const std::size_t columns = source.extent(1);
+    const std::size_t group = tuning.quantized_group;
+    const std::size_t groups = (columns + group - 1) / group;
+    const Tensor tensor{allocate(checked_product(rows, columns)), 0, rows, columns,
+                        allocate(checked_product(rows * groups, sizeof(_Float16)))};
+    auto* codes = static_cast<std::int8_t*>(tensor.buffer.contents);
+    auto* scales = static_cast<_Float16*>(tensor.scales.contents);
+    for (std::size_t row = 0; row < rows; ++row) {
+        const float* values = source.row(row);
+        for (std::size_t index = 0; index < groups; ++index) {
+            const std::size_t start = index * group;
+            const std::size_t end = std::min(start + group, columns);
+            float largest = 0;
+            for (std::size_t column = start; column < end; ++column) {
+                if (!std::isfinite(values[column])) {
+                    throw std::invalid_argument("a weight is not finite");
+                }
+                largest = std::max(largest, std::fabs(values[column]));
+            }
+            auto scale = static_cast<_Float16>(largest / kLargestInt8);
+            if (!std::isfinite(static_cast<float>(scale))) {
+                throw std::invalid_argument("a weight is too large for 8-bit storage");
+            }
+            if (static_cast<float>(scale) == 0) {
+                scale = 1;
+            }
+            scales[row * groups + index] = scale;
+            for (std::size_t column = start; column < end; ++column) {
+                const float code = std::nearbyint(values[column] / static_cast<float>(scale));
+                codes[row * columns + column] =
+                    static_cast<std::int8_t>(std::clamp(code, -kLargestInt8, kLargestInt8));
+            }
+        }
+    }
+    return tensor;
+}
+
 id<MTLComputePipelineState> Model::State::pipeline(NSString* name) const {
     NSError* error = nil;
     const id<MTLFunction> function = [library newFunctionWithName:name];
@@ -419,7 +482,7 @@ id<MTLComputePipelineState> Model::State::pipeline(NSString* name) const {
 }
 
 void Model::State::prepare(std::size_t rows, std::size_t visible_tokens) {
-    plan = plan_scratch(shape, tuning, rows, visible_tokens);
+    plan = plan_scratch(shape, tuning, precision, rows, visible_tokens);
     grow(scratch, checked_product(plan.capacity_elements, sizeof(float)));
 }
 
@@ -450,6 +513,14 @@ KeyValueCache::KeyValueCache(const Model* owner, std::size_t capacity_tokens,
     : owner_(owner), capacity_tokens_(capacity_tokens), storage_(std::move(storage)) {}
 
 KeyValueCache::~KeyValueCache() = default;
+
+void KeyValueCache::truncate(std::size_t tokens) {
+    const std::scoped_lock lock(in_use_);
+    if (tokens > committed_tokens_) {
+        throw std::invalid_argument("cannot keep more tokens than the cache holds");
+    }
+    committed_tokens_ = tokens;
+}
 
 std::size_t KeyValueCache::storage_bytes() const {
     return storage_->buffer.length;
@@ -553,8 +624,47 @@ void encode_multiplication(State& state, Submission& submission, MPSMatrix* left
 }
 
 template <typename State>
+void encode_quantized_rows(const State& state, Submission& submission, const Tensor& x,
+                           const Tensor& weight, const Tensor& y) {
+    const id<MTLComputePipelineState> pipeline = state.project_rows_int8;
+    const std::size_t threads =
+        group_threads(pipeline, pipeline.maxTotalThreadsPerThreadgroup, kMemoryAlignment);
+    const std::size_t outputs_per_group = threads / pipeline.threadExecutionWidth;
+    for (std::size_t start = 0; start < x.rows; start += kMaxQuantizedRows) {
+        const std::size_t rows = std::min(kMaxQuantizedRows, x.rows - start);
+        Tensor x_rows = x;
+        x_rows.offset_bytes += start * x.columns * state.stored_element_bytes;
+        Tensor y_rows = y;
+        y_rows.offset_bytes += start * y.columns * sizeof(float);
+        const id<MTLComputeCommandEncoder> encoder = submission.compute(pipeline);
+        bind(encoder, {x_rows, weight, {weight.scales, 0, 1, 1}, y_rows});
+        bind_value(encoder, ProjectionShape{narrow(weight.columns), narrow(weight.rows)}, 4);
+        bind_value(encoder, narrow(rows), 5);
+        [encoder dispatchThreadgroups:MTLSizeMake((weight.rows + outputs_per_group - 1) /
+                                                      outputs_per_group,
+                                                  1, 1)
+                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    }
+}
+
+template <typename State>
 void encode_projection(State& state, Submission& submission, const Tensor& x, const Tensor& weight,
                        const Tensor& y) {
+    if (weight.scales != nil) {
+        if (x.rows <= kMaxQuantizedRows || weight.rows == state.shape.vocabulary_rows) {
+            encode_quantized_rows(state, submission, x, weight, y);
+            return;
+        }
+        const Tensor expanded = state.slot(kExpandedWeight, weight.rows, weight.columns);
+        const id<MTLComputeCommandEncoder> encoder = submission.compute(state.expand_int8);
+        bind(encoder, {weight, {weight.scales, 0, 1, 1}, expanded});
+        bind_value(encoder, narrow(weight.columns), 3);
+        dispatch_elements(encoder, state.expand_int8, weight.columns, weight.rows);
+        encode_multiplication(state, submission, matrix(x, state.stored_element_bytes),
+                              matrix(expanded, state.stored_element_bytes), true,
+                              matrix(y, sizeof(float)));
+        return;
+    }
     if (x.rows == 1) {
         encode_row_projection(submission, state.project_row, x, weight, y);
         return;
@@ -688,12 +798,15 @@ void encode_residual(const State& state, Submission& submission, const Tensor& h
 }
 
 std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCache& cache,
-                                  const Recorder& record) {
+                                  const Recorder& record, std::size_t logit_rows) {
     State& state = *state_;
     const std::scoped_lock lock(state.in_use, cache.in_use_);
     const ModelShape& shape = state.shape;
     if (ids.empty()) {
         throw std::invalid_argument("token IDs must not be empty");
+    }
+    if (logit_rows == 0 || logit_rows > ids.size()) {
+        throw std::invalid_argument("cannot score more rows than tokens");
     }
     if (cache.owner_ != this) {
         throw std::invalid_argument("cache belongs to a different model");
@@ -731,6 +844,9 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
         const std::size_t largest_chunk = std::min(rows_per_submission, ids.size());
         state.prepare(largest_chunk, cache.committed_tokens_ + ids.size());
         state.prepare_inputs(ids.size());
+        state.grow(state.outputs, checked_product(checked_product(logit_rows, shape.vocabulary_rows),
+                                                  sizeof(float)));
+        const std::size_t first_scored = ids.size() - logit_rows;
         auto* input_words = static_cast<std::uint32_t*>(state.inputs.contents);
         std::uint32_t& first_nonfinite = input_words[0];
         first_nonfinite = kEveryLayerFinite;
@@ -764,10 +880,18 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
             const Tensor cosines = input(cosine_start + start * half_width, rows, half_width);
             const Tensor sines = input(sine_start + start * half_width, rows, half_width);
 
-            const id<MTLComputeCommandEncoder> encoder = submission.compute(state.embed);
-            bind(encoder, {id_slot, state.embedding, hidden});
-            bind_value(encoder, narrow(channels), 3);
-            dispatch_elements(encoder, state.embed, channels, rows);
+            if (state.embedding.scales == nil) {
+                const id<MTLComputeCommandEncoder> encoder = submission.compute(state.embed);
+                bind(encoder, {id_slot, state.embedding, hidden});
+                bind_value(encoder, narrow(channels), 3);
+                dispatch_elements(encoder, state.embed, channels, rows);
+            } else {
+                const id<MTLComputeCommandEncoder> encoder = submission.compute(state.embed_int8);
+                bind(encoder,
+                     {id_slot, state.embedding, {state.embedding.scales, 0, 1, 1}, hidden});
+                bind_value(encoder, narrow(channels), 4);
+                dispatch_elements(encoder, state.embed_int8, channels, rows);
+            }
             observe("embedding", hidden);
 
             for (std::size_t layer = 0; layer < shape.layers; ++layer) {
@@ -831,15 +955,18 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
                 observe("layer_output", hidden);
             }
 
-            const Tensor logits = state.slot(kLogits, 1, shape.vocabulary_rows);
-            if (last_chunk) {
-                Tensor last_row = hidden;
-                last_row.offset_bytes += (rows - 1) * channels * sizeof(float);
-                last_row.rows = 1;
-                const Tensor normalized = state.slot(kNormalized, 1, channels);
-                encode_norm(state, submission, last_row, state.final_norm, normalized);
-                encode_row_projection(submission, state.project_row, normalized,
-                                      state.embedding, logits);
+            if (start + rows > first_scored) {
+                const std::size_t first = std::max(first_scored, start);
+                const std::size_t scored = start + rows - first;
+                const Tensor normalized = state.slot(kNormalized, scored, channels);
+                encode_norm(state, submission,
+                            matrix_at(hidden, (first - start) * channels, sizeof(float), scored,
+                                      channels),
+                            state.final_norm, normalized);
+                const Tensor logits{state.outputs,
+                                    (first - first_scored) * shape.vocabulary_rows * sizeof(float),
+                                    scored, shape.vocabulary_rows};
+                encode_projection(state, submission, normalized, state.embedding, logits);
             }
             submission.commit();
             if (last_chunk) {
@@ -848,7 +975,8 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
                     throw NonfiniteActivation("layer " + std::to_string(first_nonfinite) +
                                               " produced a nonfinite activation");
                 }
-                std::vector<float> result = read(logits);
+                std::vector<float> result =
+                    read({state.outputs, 0, logit_rows, shape.vocabulary_rows});
                 cache.committed_tokens_ += ids.size();
                 return result;
             }

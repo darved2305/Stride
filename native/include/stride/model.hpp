@@ -27,6 +27,7 @@ public:
 
     std::size_t committed_tokens() const { return committed_tokens_; }
     std::size_t capacity_tokens() const { return capacity_tokens_; }
+    void truncate(std::size_t tokens);
     std::size_t storage_bytes() const { return storage_.bytes(); }
 
 private:
@@ -58,7 +59,7 @@ public:
     Model(const ModelShape& shape, ModelWeights weights, cpu::Kernels kernels);
 
     std::vector<float> forward(std::span<const std::int64_t> ids, KeyValueCache& cache,
-                               const Recorder& record);
+                               const Recorder& record, std::size_t logit_rows = 1);
     const ModelShape& shape() const { return shape_; }
     ArenaUsage arena_usage();
 

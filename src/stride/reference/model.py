@@ -51,7 +51,20 @@ def forward(
     cache: KeyValueCache | None = None,
     record: Recorder = ignore_activation,
 ) -> np.ndarray:
+    return score(spec, weights, ids, 1, cache, record)[0]
+
+
+def score(
+    spec: ModelSpec,
+    weights: ModelWeights,
+    ids: Sequence[int],
+    logit_rows: int,
+    cache: KeyValueCache | None = None,
+    record: Recorder = ignore_activation,
+) -> np.ndarray:
     ids = np.asarray(ids)
+    if not 0 < logit_rows <= max(len(ids), 1):
+        raise ValueError(f"cannot score {logit_rows} of {len(ids)} rows")
     hidden = ops.embed(weights.embedding, ids)
     rows = len(ids)
     cached_tokens = cache.committed_tokens if cache is not None else 0
@@ -77,9 +90,9 @@ def forward(
         if not np.isfinite(hidden).all():
             raise FloatingPointError(f"layer {layer} produced a nonfinite activation")
 
-    last_row = ops.rms_norm(hidden[-1:], weights.final_norm, spec.norm_epsilon)
-    record("final_norm", last_row)
-    logits = ops.project(last_row, weights.embedding)[0]
+    last_rows = ops.rms_norm(hidden[-logit_rows:], weights.final_norm, spec.norm_epsilon)
+    record("final_norm", last_rows)
+    logits = ops.project(last_rows, weights.embedding)
     if cache is not None:
         cache.commit(rows)
     return logits
