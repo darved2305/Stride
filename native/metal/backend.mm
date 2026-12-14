@@ -22,6 +22,8 @@ namespace {
 
 constexpr std::size_t kMemoryAlignment = 16;
 constexpr std::size_t kMatrixSide = 8;
+constexpr std::size_t kMatrixLanes = 32;
+constexpr std::size_t kTilePaddingVectors = 1;
 constexpr std::size_t kMaxRowsPerKernel = 8;
 constexpr float kLargestInt8 = 127;
 constexpr std::uint32_t kEveryLayerFinite = std::numeric_limits<std::uint32_t>::max();
@@ -80,6 +82,38 @@ std::uint32_t narrow(std::size_t value) {
         throw std::length_error("value does not fit in a shader parameter");
     }
     return static_cast<std::uint32_t>(value);
+}
+
+bool matrix_layout_matches(id<MTLCommandQueue> queue, id<MTLComputePipelineState> probe) {
+    if (probe.threadExecutionWidth != kMatrixLanes) {
+        return false;
+    }
+    const id<MTLBuffer> elements =
+        [queue.device newBufferWithLength:2 * kMatrixLanes * sizeof(float)
+                                  options:MTLResourceStorageModeShared];
+    const id<MTLCommandBuffer> commands = [queue commandBuffer];
+    const id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:probe];
+    [encoder setBuffer:elements offset:0 atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(kMatrixLanes, 1, 1)];
+    [encoder endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted) {
+        return false;
+    }
+    const auto* held = static_cast<const float*>(elements.contents);
+    for (std::size_t lane = 0; lane < kMatrixLanes; ++lane) {
+        const std::size_t row = (lane / 4 & 4) + lane / 2 % 4;
+        const std::size_t column = (lane / 4 & 2) * 2 + lane % 2 * 2;
+        for (std::size_t element = 0; element < 2; ++element) {
+            if (held[lane * 2 + element] != static_cast<float>(row * kMatrixSide + column + element)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 std::string describe(NSError* error) {
@@ -386,7 +420,8 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
         @"MAX_DIRECT_ROWS" : @(kMaxRowsPerKernel),
         @"HEAD_VECTORS" : @(shape.head_width() / 4),
         @"PROMPT_QUERY_BLOCK" : @(tuning.prompt_attention_rows),
-        @"PROMPT_KEY_BLOCK" : @(tuning.prompt_attention_keys)
+        @"PROMPT_KEY_BLOCK" : @(tuning.prompt_attention_keys),
+        @"TILE_PADDING_VECTORS" : @(kTilePaddingVectors)
     };
     NSError* error = nil;
     library = [device newLibraryWithSource:@(kShaderSource) options:options error:&error];
@@ -412,15 +447,13 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     const std::size_t width = shape.head_width();
     const std::size_t simdgroups =
         shape.query_heads / shape.kv_heads * tuning.prompt_attention_rows / kMatrixSide;
-    const std::size_t key_block = tuning.prompt_attention_keys;
     const std::size_t lanes = attend_prompt.threadExecutionWidth;
     prompt_attention_bytes =
-        (2 * key_block * width + simdgroups * (kMatrixSide * key_block + kMatrixSide * kMatrixSide)) *
-        sizeof(float);
-    fused_prompt_attention = width % kMatrixSide == 0 && lanes % kMatrixSide == 0 &&
-                             key_block % (lanes / kMatrixSide) == 0 &&
+        2 * tuning.prompt_attention_keys * (width + 4 * kTilePaddingVectors) * sizeof(float);
+    fused_prompt_attention = width % kMatrixSide == 0 && lanes == kMatrixLanes &&
                              prompt_attention_bytes <= device.maxThreadgroupMemoryLength &&
-                             simdgroups * lanes <= attend_prompt.maxTotalThreadsPerThreadgroup;
+                             simdgroups * lanes <= attend_prompt.maxTotalThreadsPerThreadgroup &&
+                             matrix_layout_matches(queue, pipeline(@"probe_matrix_layout"));
     split_queries = pipeline(@"split_queries");
     causal_weights = pipeline(@"causal_weights");
     join_heads = pipeline(@"join_heads");
@@ -647,6 +680,10 @@ std::unique_ptr<KeyValueCache> Model::create_cache(std::size_t capacity_tokens) 
 StepTiming Model::last_step() const {
     const std::scoped_lock lock(state_->in_use);
     return state_->last_step;
+}
+
+bool Model::fused_prompt_attention() const {
+    return state_->fused_prompt_attention;
 }
 
 bool Model::profiling() const {

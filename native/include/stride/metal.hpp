@@ -81,6 +81,7 @@ public:
     DeviceInfo device_info() const;
     StepTiming last_step() const;
     bool profiling() const;
+    bool fused_prompt_attention() const;
     void set_profiling(bool enabled);
 
 private:

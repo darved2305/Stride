@@ -335,3 +335,24 @@ def test_profiling_splits_gpu_time_without_changing_logits(precision, toy_spec, 
     backend.model.profiling = False
     backend.forward(IDS, backend.create_cache(len(IDS)))
     assert backend.model.last_step.stage_gpu_seconds == {}
+
+
+def test_fused_prompt_attention_is_selected_for_a_qwen_shaped_model():
+    spec = ModelSpec(
+        layers=1,
+        channels=14 * 64,
+        intermediate_channels=40,
+        query_heads=14,
+        kv_heads=2,
+        vocabulary_rows=50,
+        max_positions=300,
+        norm_epsilon=1e-6,
+        rope_base=10000.0,
+        stop_ids=(),
+    )
+    backend = open_backend("metal-fp32", spec, random_model(spec))
+    assert backend.model.fused_prompt_attention
+    oversized = GpuSettings(prompt_attention_rows=8, prompt_attention_keys=1 << 12)
+    assert not open_backend(
+        "metal-fp32", spec, random_model(spec), oversized
+    ).model.fused_prompt_attention

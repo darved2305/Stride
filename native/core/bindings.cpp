@@ -204,7 +204,8 @@ void bind_metal(py::module_& module) {
              py::arg("record"), py::arg("logit_rows"))
         .def("device_info", &Model::device_info)
         .def_property_readonly("last_step", &Model::last_step)
-        .def_property("profiling", &Model::profiling, &Model::set_profiling);
+        .def_property("profiling", &Model::profiling, &Model::set_profiling)
+        .def_property_readonly("fused_prompt_attention", &Model::fused_prompt_attention);
 }
 #endif
 

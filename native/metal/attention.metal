@@ -158,6 +158,57 @@ kernel void join_heads(device const float* heads [[buffer(0)]],
 
 constant uint kHeadTiles = HEAD_VECTORS * 4 >= kMatrixSide ? HEAD_VECTORS * 4 / kMatrixSide : 1;
 
+typedef vec<float, 2> Fragment;
+
+inline uint matrix_row(uint lane) {
+    return (lane / 4 & 4) + lane / 2 % 4;
+}
+
+inline uint matrix_column(uint lane) {
+    return (lane / 4 & 2) * 2 + lane % 2 * 2;
+}
+
+inline Fragment multiply_accumulate(Fragment left, Fragment right, Fragment total) {
+    simdgroup_float8x8 left_matrix;
+    simdgroup_float8x8 right_matrix;
+    simdgroup_float8x8 total_matrix;
+    simdgroup_float8x8 result;
+    reinterpret_cast<thread Fragment&>(left_matrix.thread_elements()) = left;
+    reinterpret_cast<thread Fragment&>(right_matrix.thread_elements()) = right;
+    reinterpret_cast<thread Fragment&>(total_matrix.thread_elements()) = total;
+    simdgroup_multiply_accumulate(result, left_matrix, right_matrix, total_matrix);
+    return reinterpret_cast<thread Fragment&>(result.thread_elements());
+}
+
+inline float row_max(float value) {
+    value = max(value, simd_shuffle_xor(value, 1));
+    return max(value, simd_shuffle_xor(value, 8));
+}
+
+inline float row_sum(float value) {
+    value += simd_shuffle_xor(value, 1);
+    return value + simd_shuffle_xor(value, 8);
+}
+
+kernel void probe_matrix_layout(device float* elements [[buffer(0)]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint lanes [[threads_per_simdgroup]]) {
+    threadgroup float values[kMatrixElements];
+    for (uint index = lane; index < kMatrixElements; index += lanes) {
+        values[index] = index;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 matrix;
+    simdgroup_load(matrix, values, kMatrixSide);
+    const Fragment held = reinterpret_cast<thread Fragment&>(matrix.thread_elements());
+    elements[lane * 2] = held[0];
+    elements[lane * 2 + 1] = held[1];
+}
+
+constant uint kKeyTiles = PROMPT_KEY_BLOCK / kMatrixSide;
+constant uint kTileVectors = HEAD_VECTORS + TILE_PADDING_VECTORS;
+constant uint kTileStride = kTileVectors * 4;
+
 kernel void attend_prompt(device const float* q [[buffer(0)]],
                           device const float* k [[buffer(1)]],
                           device const stored* v [[buffer(2)]],
@@ -170,8 +221,7 @@ kernel void attend_prompt(device const float* q [[buffer(0)]],
                           uint2 thread_position [[thread_position_in_threadgroup]],
                           uint2 group_size [[threads_per_threadgroup]],
                           uint group [[simdgroup_index_in_threadgroup]],
-                          uint lane [[thread_index_in_simdgroup]],
-                          uint lanes [[threads_per_simdgroup]]) {
+                          uint lane [[thread_index_in_simdgroup]]) {
     const uint width = kHeadTiles * kMatrixSide;
     const uint thread_index = thread_position.x;
     const uint threads = group_size.x;
@@ -183,125 +233,108 @@ kernel void attend_prompt(device const float* q [[buffer(0)]],
     const uint cache_offset = kv_head * shape.capacity_tokens * width;
     const uint row_stride = shape.query_heads * width;
     threadgroup float* key_tile = memory;
-    threadgroup float* value_tile = key_tile + PROMPT_KEY_BLOCK * width;
-    threadgroup float* scores =
-        value_tile + PROMPT_KEY_BLOCK * width + group * (kMatrixSide * PROMPT_KEY_BLOCK + kMatrixElements);
-    threadgroup float* diagonal = scores + kMatrixSide * PROMPT_KEY_BLOCK;
+    threadgroup float* value_tile = key_tile + PROMPT_KEY_BLOCK * kTileStride;
+    threadgroup float4* key_vectors = reinterpret_cast<threadgroup float4*>(key_tile);
+    threadgroup float4* value_vectors = reinterpret_cast<threadgroup float4*>(value_tile);
+    device const packed_float4* k_vectors = reinterpret_cast<device const packed_float4*>(k);
+    device const packed_vec<stored, 4>* v_vectors =
+        reinterpret_cast<device const packed_vec<stored, 4>*>(v);
 
-    const uint lanes_per_row = lanes / kMatrixSide;
-    const uint row_in_group = lane / lanes_per_row;
-    const uint columns_per_lane = PROMPT_KEY_BLOCK / lanes_per_row;
-    const uint first_column = lane % lanes_per_row * columns_per_lane;
-    const uint query_position = shape.cached_tokens + first_row + group_row + row_in_group;
+    const uint row_in_tile = matrix_row(lane);
+    const uint column_in_tile = matrix_column(lane);
+    const uint query_position = shape.cached_tokens + first_row + group_row + row_in_tile;
     const uint visible_keys = shape.cached_tokens + min(first_row + PROMPT_QUERY_BLOCK, rows);
+    const float scale = rsqrt(float(width));
 
-    for (uint index = lane; index < kMatrixElements; index += lanes) {
-        diagonal[index] = index % (kMatrixSide + 1) == 0 ? rsqrt(float(width)) : 0;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_float8x8 scale_rows;
-    simdgroup_load(scale_rows, diagonal, kMatrixSide);
-    device const float* query_rows = q + (first_row + group_row) * row_stride + query_head * width;
-    simdgroup_float8x8 query[kHeadTiles];
-    simdgroup_float8x8 attended[kHeadTiles];
+    device const float* query_row =
+        q + (first_row + group_row + row_in_tile) * row_stride + query_head * width + column_in_tile;
+    Fragment query[kHeadTiles];
+    Fragment attended[kHeadTiles];
     for (uint tile = 0; tile < kHeadTiles; ++tile) {
-        simdgroup_float8x8 loaded;
-        simdgroup_load(loaded, query_rows + tile * kMatrixSide, row_stride);
-        simdgroup_multiply(query[tile], scale_rows, loaded);
-        attended[tile] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+        query[tile] = Fragment(query_row[tile * kMatrixSide], query_row[tile * kMatrixSide + 1]) *
+                      scale;
+        attended[tile] = Fragment(0);
     }
+    threadgroup const float* key_lane = key_tile + column_in_tile * kTileStride + row_in_tile;
+    threadgroup const float* value_lane = value_tile + row_in_tile * kTileStride + column_in_tile;
     float largest = -MAXFLOAT;
     float total = 0;
 
     for (uint first_key = 0; first_key < visible_keys; first_key += PROMPT_KEY_BLOCK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint index = thread_index; index < PROMPT_KEY_BLOCK * width; index += threads) {
-            const uint key = first_key + index / width;
-            const uint source = cache_offset + key * width + index % width;
+        for (uint index = thread_index; index < PROMPT_KEY_BLOCK * HEAD_VECTORS;
+             index += threads) {
+            const uint key_in_block = index / HEAD_VECTORS;
+            const uint key = first_key + key_in_block;
+            const uint source = (cache_offset + key * width) / 4 + index % HEAD_VECTORS;
+            const uint target = key_in_block * kTileVectors + index % HEAD_VECTORS;
             const bool present = key < visible_keys;
-            key_tile[index] = present ? k[source] : 0;
-            value_tile[index] = present ? float(v[source]) : 0;
+            key_vectors[target] = present ? float4(k_vectors[source]) : float4(0);
+            value_vectors[target] = present ? float4(v_vectors[source]) : float4(0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint block_column = 0; block_column < PROMPT_KEY_BLOCK / kMatrixSide; ++block_column) {
-            simdgroup_float8x8 block_scores = make_filled_simdgroup_matrix<float, 8, 8>(0);
+        Fragment scores[kKeyTiles];
+        for (uint key_tile_index = 0; key_tile_index < kKeyTiles; ++key_tile_index) {
+            scores[key_tile_index] = Fragment(0);
+            threadgroup const float* keys = key_lane + key_tile_index * kMatrixSide * kTileStride;
             for (uint tile = 0; tile < kHeadTiles; ++tile) {
-                simdgroup_float8x8 transposed_keys;
-                simdgroup_load(transposed_keys,
-                               key_tile + block_column * kMatrixSide * width + tile * kMatrixSide, width, 0, true);
-                simdgroup_multiply_accumulate(block_scores, query[tile], transposed_keys,
-                                              block_scores);
+                const Fragment transposed_keys(keys[tile * kMatrixSide],
+                                               keys[tile * kMatrixSide + kTileStride]);
+                scores[key_tile_index] =
+                    multiply_accumulate(query[tile], transposed_keys, scores[key_tile_index]);
             }
-            simdgroup_store(block_scores, scores + block_column * kMatrixSide, PROMPT_KEY_BLOCK);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        threadgroup float* row_scores = scores + row_in_group * PROMPT_KEY_BLOCK;
+        const uint first_column = first_key + column_in_tile;
         float block_largest = largest;
-        for (uint column = first_column; column < first_column + columns_per_lane; ++column) {
-            if (first_key + column <= query_position) {
-                block_largest = max(block_largest, row_scores[column]);
+        for (uint key_tile_index = 0; key_tile_index < kKeyTiles; ++key_tile_index) {
+            const uint column = first_column + key_tile_index * kMatrixSide;
+            if (column <= query_position) {
+                block_largest = max(block_largest, scores[key_tile_index][0]);
+            }
+            if (column + 1 <= query_position) {
+                block_largest = max(block_largest, scores[key_tile_index][1]);
             }
         }
-        for (uint offset = 1; offset < lanes_per_row; offset <<= 1) {
-            block_largest = max(block_largest, simd_shuffle_xor(block_largest, offset));
-        }
+        block_largest = row_max(block_largest);
         float block_total = 0;
-        for (uint column = first_column; column < first_column + columns_per_lane; ++column) {
-            const float weight = first_key + column <= query_position
-                                     ? exp(row_scores[column] - block_largest)
-                                     : 0;
-            row_scores[column] = weight;
-            block_total += weight;
+        for (uint key_tile_index = 0; key_tile_index < kKeyTiles; ++key_tile_index) {
+            const uint column = first_column + key_tile_index * kMatrixSide;
+            const Fragment weights(
+                column <= query_position ? exp(scores[key_tile_index][0] - block_largest) : 0,
+                column + 1 <= query_position ? exp(scores[key_tile_index][1] - block_largest) : 0);
+            scores[key_tile_index] = weights;
+            block_total += weights[0] + weights[1];
         }
-        for (uint offset = 1; offset < lanes_per_row; offset <<= 1) {
-            block_total += simd_shuffle_xor(block_total, offset);
-        }
+        block_total = row_sum(block_total);
         const float rescale = exp(largest - block_largest);
         total = total * rescale + block_total;
         largest = block_largest;
-        if (first_column == 0) {
-            diagonal[row_in_group * (kMatrixSide + 1)] = rescale;
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_float8x8 rescale_rows;
-        simdgroup_load(rescale_rows, diagonal, kMatrixSide);
         for (uint tile = 0; tile < kHeadTiles; ++tile) {
-            simdgroup_float8x8 scaled;
-            simdgroup_multiply(scaled, rescale_rows, attended[tile]);
-            attended[tile] = scaled;
+            attended[tile] *= rescale;
         }
-        for (uint block_column = 0; block_column < PROMPT_KEY_BLOCK / kMatrixSide; ++block_column) {
-            simdgroup_float8x8 weights;
-            simdgroup_load(weights, scores + block_column * kMatrixSide, PROMPT_KEY_BLOCK);
+        for (uint key_tile_index = 0; key_tile_index < kKeyTiles; ++key_tile_index) {
+            threadgroup const float* values =
+                value_lane + key_tile_index * kMatrixSide * kTileStride;
             for (uint tile = 0; tile < kHeadTiles; ++tile) {
-                simdgroup_float8x8 values;
-                simdgroup_load(values, value_tile + block_column * kMatrixSide * width + tile * kMatrixSide, width);
-                simdgroup_multiply_accumulate(attended[tile], weights, values, attended[tile]);
+                const Fragment value_pair(values[tile * kMatrixSide],
+                                          values[tile * kMatrixSide + 1]);
+                attended[tile] =
+                    multiply_accumulate(scores[key_tile_index], value_pair, attended[tile]);
             }
         }
     }
 
-    if (first_column == 0) {
-        diagonal[row_in_group * (kMatrixSide + 1)] = 1 / total;
+    const uint row = first_row + group_row + row_in_tile;
+    if (row >= rows) {
+        return;
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_float8x8 normalize;
-    simdgroup_load(normalize, diagonal, kMatrixSide);
+    const float normalizer = 1 / total;
+    device stored* output_row = output + row * row_stride + query_head * width + column_in_tile;
     for (uint tile = 0; tile < kHeadTiles; ++tile) {
-        simdgroup_float8x8 normalized;
-        simdgroup_multiply(normalized, normalize, attended[tile]);
-        simdgroup_store(normalized, scores, kMatrixSide);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint index = lane; index < kMatrixElements; index += lanes) {
-            const uint row = first_row + group_row + index / kMatrixSide;
-            if (row < rows) {
-                output[row * row_stride + query_head * width + tile * kMatrixSide + index % kMatrixSide] =
-                    stored(scores[index]);
-            }
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        output_row[tile * kMatrixSide] = stored(attended[tile][0] * normalizer);
+        output_row[tile * kMatrixSide + 1] = stored(attended[tile][1] * normalizer);
     }
 }
