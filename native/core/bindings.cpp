@@ -148,6 +148,7 @@ void bind_metal(py::module_& module) {
     using stride::metal::KeyValueCache;
     using stride::metal::Model;
     using stride::metal::Precision;
+    using stride::metal::StepTiming;
 
     py::class_<DeviceInfo>(module, "MetalDeviceInfo")
         .def_readonly("name", &DeviceInfo::name)
@@ -155,6 +156,13 @@ void bind_metal(py::module_& module) {
         .def_readonly("allocated_bytes", &DeviceInfo::allocated_bytes)
         .def_readonly("execution_width", &DeviceInfo::execution_width)
         .def_readonly("max_threads_per_threadgroup", &DeviceInfo::max_threads_per_threadgroup);
+
+    py::class_<StepTiming>(module, "MetalStepTiming")
+        .def_readonly("encode_seconds", &StepTiming::encode_seconds)
+        .def_readonly("gpu_seconds", &StepTiming::gpu_seconds)
+        .def_readonly("gpu_span_seconds", &StepTiming::gpu_span_seconds)
+        .def_readonly("wall_seconds", &StepTiming::wall_seconds)
+        .def_readonly("submissions", &StepTiming::submissions);
 
     py::class_<KeyValueCache>(module, "MetalKeyValueCache")
         .def("truncate", &KeyValueCache::truncate, py::arg("tokens"))
@@ -187,7 +195,8 @@ void bind_metal(py::module_& module) {
              py::arg("cache"), py::arg("record") = py::none())
         .def("score", &score<Model, KeyValueCache>, py::arg("ids").noconvert(), py::arg("cache"),
              py::arg("record"), py::arg("logit_rows"))
-        .def("device_info", &Model::device_info);
+        .def("device_info", &Model::device_info)
+        .def_property_readonly("last_step", &Model::last_step);
 }
 #endif
 

@@ -5,6 +5,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -166,6 +167,7 @@ struct Model::State {
     id<MTLBuffer> outputs;
     std::map<std::array<std::size_t, 4>, MPSMatrixMultiplication*> multiplications;
     std::mutex in_use;
+    StepTiming last_step;
 };
 
 namespace {
@@ -214,6 +216,7 @@ public:
                 failed = true;
                 error = submitted.error;
             }
+            record_gpu_time(submitted);
         }
         in_flight_.clear();
         if (failed) {
@@ -221,7 +224,23 @@ public:
         }
     }
 
+    double gpu_seconds() const { return gpu_seconds_; }
+    double gpu_span_seconds() const { return submissions_ == 0 ? 0 : last_end_ - first_start_; }
+    std::size_t submissions() const { return submissions_; }
+
 private:
+    void record_gpu_time(id<MTLCommandBuffer> submitted) {
+        const CFTimeInterval start = submitted.GPUStartTime;
+        const CFTimeInterval end = submitted.GPUEndTime;
+        if (end <= start) {
+            return;
+        }
+        first_start_ = submissions_ == 0 ? start : std::min(first_start_, start);
+        last_end_ = submissions_ == 0 ? end : std::max(last_end_, end);
+        gpu_seconds_ += end - start;
+        ++submissions_;
+    }
+
     id<MTLCommandBuffer> commands() {
         if (commands_ == nil) {
             commands_ = [queue_ commandBuffer];
@@ -238,6 +257,10 @@ private:
     std::vector<id<MTLCommandBuffer>> in_flight_;
     id<MTLCommandBuffer> commands_ = nil;
     id<MTLComputeCommandEncoder> encoder_ = nil;
+    double gpu_seconds_ = 0;
+    double first_start_ = 0;
+    double last_end_ = 0;
+    std::size_t submissions_ = 0;
 };
 
 void bind(id<MTLComputeCommandEncoder> encoder, std::initializer_list<Tensor> tensors) {
@@ -588,6 +611,11 @@ std::unique_ptr<KeyValueCache> Model::create_cache(std::size_t capacity_tokens) 
         new KeyValueCache(this, capacity_tokens, std::move(storage)));
 }
 
+StepTiming Model::last_step() const {
+    const std::scoped_lock lock(state_->in_use);
+    return state_->last_step;
+}
+
 DeviceInfo Model::device_info() const {
     return {state_->device.name.UTF8String, state_->device.recommendedMaxWorkingSetSize,
             state_->device.currentAllocatedSize, state_->attend_rows.threadExecutionWidth,
@@ -843,6 +871,7 @@ void encode_residual(const State& state, Submission& submission, const Tensor& h
 
 std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCache& cache,
                                   const Recorder& record, std::size_t logit_rows) {
+    const auto started = std::chrono::steady_clock::now();
     State& state = *state_;
     const std::scoped_lock lock(state.in_use, cache.in_use_);
     const ModelShape& shape = state.shape;
@@ -1019,6 +1048,7 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
             }
             submission.commit();
             if (last_chunk) {
+                const auto encoded = std::chrono::steady_clock::now();
                 submission.wait();
                 if (first_nonfinite != kEveryLayerFinite) {
                     throw NonfiniteActivation("layer " + std::to_string(first_nonfinite) +
@@ -1027,6 +1057,13 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
                 std::vector<float> result =
                     read({state.outputs, 0, logit_rows, shape.vocabulary_rows});
                 cache.committed_tokens_ += ids.size();
+                const auto seconds = [](auto duration) {
+                    return std::chrono::duration<double>(duration).count();
+                };
+                state.last_step = {seconds(encoded - started), submission.gpu_seconds(),
+                                   submission.gpu_span_seconds(),
+                                   seconds(std::chrono::steady_clock::now() - started),
+                                   submission.submissions()};
                 return result;
             }
         }

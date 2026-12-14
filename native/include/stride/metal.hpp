@@ -34,6 +34,14 @@ struct DeviceInfo {
     std::size_t max_threads_per_threadgroup;
 };
 
+struct StepTiming {
+    double encode_seconds = 0;
+    double gpu_seconds = 0;
+    double gpu_span_seconds = 0;
+    double wall_seconds = 0;
+    std::size_t submissions = 0;
+};
+
 class Model;
 
 class KeyValueCache {
@@ -69,6 +77,7 @@ public:
     std::vector<float> forward(std::span<const std::int64_t> ids, KeyValueCache& cache,
                                const Recorder& record, std::size_t logit_rows = 1);
     DeviceInfo device_info() const;
+    StepTiming last_step() const;
 
 private:
     struct State;

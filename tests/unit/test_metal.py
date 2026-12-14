@@ -290,3 +290,24 @@ def test_fused_prompt_attention_matches_the_reference(
         expected = reference.score(part, reference_cache, len(part))
         error = np.sqrt(np.mean((actual - expected) ** 2) / np.mean(expected**2))
         assert error <= MAX_FP32_NORMALIZED_RMS
+
+
+def test_step_timing_describes_the_last_forward(toy_spec, toy_weights):
+    backend = open_backend(
+        "metal", toy_spec, toy_weights, GpuSettings(prompt_rows_per_submission=4)
+    )
+    initial = backend.model.last_step
+    assert (initial.wall_seconds, initial.gpu_seconds, initial.submissions) == (0, 0, 0)
+    cache = backend.create_cache(len(IDS) + 1)
+    backend.forward(IDS, cache)
+    prompt = backend.model.last_step
+    assert prompt.submissions == 3
+    backend.forward([7], cache)
+    step = backend.model.last_step
+    assert step.submissions == 1
+    for timing in (prompt, step):
+        assert 0 < timing.encode_seconds <= timing.wall_seconds
+        assert 0 < timing.gpu_seconds <= timing.gpu_span_seconds <= timing.wall_seconds
+    with pytest.raises(ValueError):
+        backend.forward([10_000], cache)
+    assert backend.model.last_step.submissions == step.submissions
