@@ -81,11 +81,52 @@ class SpeculationSettings:
 
 
 @dataclass(frozen=True)
+class ServingSettings:
+    most_active: int = 4
+    most_waiting: int = 32
+    rows_per_step: int = 256
+    prompt_rows_per_request: int = 128
+    tokens_per_page: int = 16
+    capacity_pages: int = 512
+    most_new_tokens: int = 1024
+    default_new_tokens: int = 128
+    most_pending_events: int = 32
+    stalled_seconds: float = 2.0
+    queue_seconds: float = 30.0
+    request_seconds: float = 120.0
+
+    def __post_init__(self):
+        require_positive_integers(
+            self,
+            (
+                "most_active",
+                "most_waiting",
+                "rows_per_step",
+                "prompt_rows_per_request",
+                "tokens_per_page",
+                "capacity_pages",
+                "most_new_tokens",
+                "default_new_tokens",
+                "most_pending_events",
+            ),
+        )
+        if self.most_active >= self.rows_per_step:
+            raise SettingsError("rows_per_step must exceed most_active")
+        if self.default_new_tokens > self.most_new_tokens:
+            raise SettingsError("default_new_tokens must not exceed most_new_tokens")
+        for name in ("stalled_seconds", "queue_seconds", "request_seconds"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not 0 < value < float("inf"):
+                raise SettingsError(f"{name} must be a positive number")
+
+
+@dataclass(frozen=True)
 class RuntimeSettings:
     max_sequence_tokens: int = 2048
     max_prompt_bytes: int = 256 << 10
     gpu: GpuSettings = field(default_factory=GpuSettings)
     speculation: SpeculationSettings = field(default_factory=SpeculationSettings)
+    serving: ServingSettings = field(default_factory=ServingSettings)
 
     def __post_init__(self):
         require_positive_integers(self, ("max_sequence_tokens", "max_prompt_bytes"))
@@ -109,7 +150,11 @@ def load_settings(path: Path | None) -> RuntimeSettings:
         raise SettingsError(f"cannot read settings: {error}") from error
     if isinstance(values, dict):
         values = dict(values)
-        for name, kind in (("gpu", GpuSettings), ("speculation", SpeculationSettings)):
+        for name, kind in (
+            ("gpu", GpuSettings),
+            ("speculation", SpeculationSettings),
+            ("serving", ServingSettings),
+        ):
             if name in values:
                 values[name] = build(kind, values[name])
     return build(RuntimeSettings, values)
