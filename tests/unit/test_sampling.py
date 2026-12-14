@@ -8,9 +8,11 @@ from stride.sampling import (
     SamplingSettings,
     choice_is_clear,
     choose_token,
-    filtered_distribution,
+    cumulative_distribution,
     penalize_repetition,
     philox4x32,
+    ranked_ids,
+    top_margin,
     uniform,
 )
 
@@ -21,10 +23,69 @@ def logits_for(*probabilities):
 
 
 def distribution(logits, **settings):
-    ids, probabilities = filtered_distribution(
-        logits, SamplingSettings(**({"temperature": 1.0} | settings))
+    ids, cumulative = cumulative_distribution(
+        logits, SamplingSettings(**({"temperature": 1.0} | settings)), 0.5
     )
-    return ids.tolist(), probabilities
+    return ids.tolist(), np.diff(cumulative, prepend=0.0)
+
+
+def sorted_distribution(logits, settings):
+    ids = np.argsort(-logits, kind="stable")
+    if settings.top_k:
+        ids = ids[: settings.top_k]
+    scaled = logits[ids].astype(np.float64) / settings.temperature
+    probabilities = np.exp(scaled - scaled[0])
+    kept = np.count_nonzero(probabilities >= settings.min_p)
+    ids, probabilities = ids[:kept], probabilities[:kept]
+    probabilities /= probabilities.sum()
+    if settings.top_p < 1:
+        kept = int(np.searchsorted(np.cumsum(probabilities), settings.top_p)) + 1
+        ids, probabilities = ids[:kept], probabilities[:kept]
+        probabilities /= probabilities.sum()
+    cumulative = np.cumsum(probabilities)
+    return ids, cumulative / cumulative[-1]
+
+
+def sorted_choice(logits, settings, token_index):
+    if settings.temperature == 0:
+        return int(np.argmax(logits))
+    ids, cumulative = sorted_distribution(logits, settings)
+    return int(ids[np.searchsorted(cumulative, uniform(settings.seed, token_index), side="right")])
+
+
+def sorted_choice_is_clear(logits, settings, token_index, margin):
+    if settings.temperature == 0:
+        return top_margin(logits) > margin
+    ids, cumulative = sorted_distribution(logits, settings)
+    draw = uniform(settings.seed, token_index)
+    choice = int(np.searchsorted(cumulative, draw, side="right"))
+    shift = margin / (4 * settings.temperature)
+    if choice > 0 and (
+        draw - cumulative[choice - 1] <= shift
+        or logits[ids[choice - 1]] - logits[ids[choice]] <= margin
+    ):
+        return False
+    if choice == len(ids) - 1:
+        return len(ids) == 1
+    return bool(
+        cumulative[choice] - draw > shift and logits[ids[choice]] - logits[ids[choice + 1]] > margin
+    )
+
+
+def random_case(generator, vocabulary):
+    logits = generator.normal(size=vocabulary) * generator.choice([0.1, 1, 4, 12])
+    if generator.random() < 0.3:
+        logits = np.round(logits)
+    if generator.random() < 0.2:
+        logits[generator.integers(0, vocabulary, max(1, vocabulary // 10))] = -np.inf
+    settings = SamplingSettings(
+        temperature=float(generator.choice([0.05, 0.3, 0.7, 1.0, 2.0])),
+        top_k=int(generator.choice([0, 0, 1, 3, 20, 1000])),
+        min_p=float(generator.choice([0.0, 0.0, 0.01, 0.2, 1.0])),
+        top_p=float(generator.choice([1.0, 1.0, 0.5, 0.9, 0.999, 1e-9])),
+        seed=int(generator.integers(0, 1 << 63)),
+    )
+    return logits.astype(np.float32), settings
 
 
 @pytest.mark.parametrize(
@@ -193,3 +254,103 @@ def test_clear_choices_survive_bounded_logit_changes():
             change = generator.uniform(-margin / 2, margin / 2, 12).astype(np.float32)
             assert choose_token(logits + change, [], settings, 0) == expected
     assert clear > 1000
+
+
+@pytest.mark.parametrize("vocabulary", [1, 2, 5, 63, 64, 65, 300, 5000, 151936])
+def test_ranked_sampling_matches_a_full_sort(vocabulary):
+    generator = np.random.default_rng(vocabulary)
+    cases = 40 if vocabulary > 10_000 else 400
+    for _ in range(cases):
+        logits, settings = random_case(generator, vocabulary)
+        if np.isneginf(logits).all():
+            continue
+        for index in range(3):
+            assert choose_token(logits, [], settings, index) == sorted_choice(
+                logits, settings, index
+            )
+            assert choice_is_clear(logits, [], settings, index, 0.1) == sorted_choice_is_clear(
+                logits, settings, index, 0.1
+            )
+
+
+def adversarial_layouts():
+    size = 151936
+    ramp = np.arange(size, dtype=np.float32)
+    strided = np.zeros(size, np.float32)
+    strided[::64] = 1
+    peaks_off_stride = np.zeros(size, np.float32)
+    peaks_off_stride[1::64] = 1
+    signed_zeros = np.where(np.arange(size) % 2, -0.0, 0.0).astype(np.float32)
+    masked = np.random.default_rng(3).normal(size=size).astype(np.float32)
+    masked[size // 2 :] = -np.inf
+    return {
+        "ascending": ramp,
+        "descending": ramp[::-1].copy(),
+        "constant": np.ones(size, np.float32),
+        "on_stride": strided,
+        "off_stride": peaks_off_stride,
+        "signed_zeros": signed_zeros,
+        "half_masked": masked,
+        "few_levels": np.random.default_rng(4).integers(0, 3, size).astype(np.float32),
+    }
+
+
+@pytest.mark.parametrize("layout", sorted(adversarial_layouts()))
+@pytest.mark.parametrize("count", [1, 2, 20, 64, 512, 4096, 151935, 151936, 200000])
+def test_ranking_matches_a_stable_sort_on_adversarial_layouts(layout, count):
+    logits = adversarial_layouts()[layout]
+    expected = np.argsort(-logits, kind="stable")[:count]
+    np.testing.assert_array_equal(ranked_ids(logits, count), expected)
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+@pytest.mark.parametrize(
+    "values",
+    [
+        [np.inf, np.nan],
+        [np.nan, np.inf],
+        [5, np.inf, np.nan, 7],
+        [-np.inf, np.nan],
+        [-np.inf, -np.inf, np.inf],
+        [1, 2, 3, np.nan],
+    ],
+)
+def test_any_nonfinite_logit_is_rejected_wherever_it_sits(values, temperature):
+    with pytest.raises(SamplingError, match="NaN or positive infinity"):
+        choose_token(np.array(values, np.float32), [], SamplingSettings(temperature=temperature), 0)
+
+
+def test_repetition_penalty_is_applied_before_the_greedy_choice():
+    logits = np.array([3.0, 2.9, -1.0], np.float32)
+    settings = SamplingSettings(repetition_penalty=1.5)
+    assert choose_token(logits, [0], settings, 0) == 1
+    assert choose_token(logits, [2], settings, 0) == 0
+
+
+def test_a_draw_at_the_end_of_the_ranked_prefix_still_sees_the_next_token():
+    logits = np.full(200, -1000.0, np.float32)
+    logits[:64] = -0.01 * np.arange(64, dtype=np.float32)
+    margin = 0.001
+    found = 0
+    for seed in range(5000):
+        settings = SamplingSettings(temperature=2.0, seed=seed)
+        if sorted_choice(logits, settings, 0) != 63:
+            continue
+        found += 1
+        assert choose_token(logits, [], settings, 0) == 63
+        assert choice_is_clear(logits, [], settings, 0, margin) == sorted_choice_is_clear(
+            logits, settings, 0, margin
+        )
+    assert found > 10
+
+
+def test_complete_distributions_are_bit_identical_to_a_full_sort():
+    generator = np.random.default_rng(11)
+    for _ in range(2000):
+        logits, settings = random_case(generator, int(generator.choice([2, 7, 40, 64])))
+        if np.isneginf(logits).all():
+            continue
+        ids, cumulative = cumulative_distribution(logits, settings, 0.5)
+        expected_ids, expected = sorted_distribution(logits, settings)
+        np.testing.assert_array_equal(ids, expected_ids)
+        assert cumulative.tobytes() == expected.tobytes()

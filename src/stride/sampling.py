@@ -18,6 +18,11 @@ SAMPLING_ORDER = (
 )
 
 
+SAMPLE_ROWS_PER_TOKEN = 16
+FIRST_PREFIX_TOKENS = 64
+PREFIX_GROWTH = 8
+
+
 class SamplingError(ValueError):
     pass
 
@@ -92,45 +97,77 @@ def top_margin(logits: np.ndarray) -> float:
     return float(logits[best] - others)
 
 
-def filtered_distribution(
-    logits: np.ndarray, settings: SamplingSettings
+def ranked_ids(logits: np.ndarray, count: int) -> np.ndarray:
+    if count >= logits.size:
+        return np.argsort(-logits, kind="stable")
+    sample = logits[:: max(1, logits.size // (count * SAMPLE_ROWS_PER_TOKEN))]
+    edge = np.partition(sample, sample.size - count)[sample.size - count]
+    pool = np.flatnonzero(logits >= edge)
+    if pool.size > count * SAMPLE_ROWS_PER_TOKEN:
+        values = logits[pool]
+        pool = pool[values >= np.partition(values, values.size - count)[values.size - count]]
+    return pool[np.argsort(-logits[pool], kind="stable")[:count]]
+
+
+def truncated_distribution(
+    logits: np.ndarray,
+    ids: np.ndarray,
+    settings: SamplingSettings,
+    total: float | None,
+    kept_tokens: int | None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    ids = np.argsort(-logits, kind="stable")
-    if settings.top_k:
-        ids = ids[: settings.top_k]
     scaled = logits[ids].astype(np.float64) / settings.temperature
     probabilities = np.exp(scaled - scaled[0])
-    kept = np.count_nonzero(probabilities >= settings.min_p)
+    if total is None:
+        kept_tokens = np.count_nonzero(probabilities >= settings.min_p)
+        ids, probabilities = ids[:kept_tokens], probabilities[:kept_tokens]
+        total = probabilities.sum()
+    probabilities = probabilities / total
+    if settings.top_p == 1:
+        cumulative = np.cumsum(probabilities)
+        return ids, cumulative / cumulative[-1] if ids.size == kept_tokens else cumulative
+    kept = int(np.searchsorted(np.cumsum(probabilities), settings.top_p)) + 1
     ids, probabilities = ids[:kept], probabilities[:kept]
-    probabilities /= probabilities.sum()
-    if settings.top_p < 1:
-        kept = int(np.searchsorted(np.cumsum(probabilities), settings.top_p)) + 1
-        ids, probabilities = ids[:kept], probabilities[:kept]
-        probabilities /= probabilities.sum()
-    return ids, probabilities
+    cumulative = np.cumsum(probabilities / probabilities.sum())
+    return ids, cumulative / cumulative[-1]
+
+
+def cumulative_distribution(
+    logits: np.ndarray, settings: SamplingSettings, draw: float
+) -> tuple[np.ndarray, np.ndarray]:
+    if settings.top_k:
+        return truncated_distribution(
+            logits, ranked_ids(logits, settings.top_k), settings, None, None
+        )
+    scaled = logits.astype(np.float64) / settings.temperature
+    weights = np.exp(scaled - scaled.max())
+    kept = weights >= settings.min_p
+    kept_tokens, total = int(np.count_nonzero(kept)), weights[kept].sum()
+    target = settings.top_p if settings.top_p < 1 else draw
+    count = FIRST_PREFIX_TOKENS
+    while True:
+        ids = ranked_ids(logits, min(count, kept_tokens))
+        if ids.size == kept_tokens:
+            return truncated_distribution(logits, ids, settings, None, None)
+        if np.cumsum(weights[ids])[-2] / total > target:
+            return truncated_distribution(logits, ids, settings, total, kept_tokens)
+        count *= PREFIX_GROWTH
 
 
 def choose_token(
     logits: np.ndarray, seen_ids: Iterable[int], settings: SamplingSettings, token_index: int
 ) -> int:
-    if np.isnan(logits).any() or np.isposinf(logits).any():
-        raise SamplingError("logits contain NaN or positive infinity")
-    if np.isneginf(logits).all():
+    best = int(np.argmax(logits))
+    if np.isneginf(logits[best]):
         raise SamplingError("no token is allowed")
-    logits = adjusted_logits(logits, seen_ids, settings)
+    if not np.isfinite(logits[best]):
+        raise SamplingError("logits contain NaN or positive infinity")
+    adjusted = adjusted_logits(logits, seen_ids, settings)
     if settings.temperature == 0:
-        return int(np.argmax(logits))
-    ids, cumulative = cumulative_distribution(logits, settings)
+        return best if adjusted is logits else int(np.argmax(adjusted))
     draw = uniform(settings.seed, token_index)
+    ids, cumulative = cumulative_distribution(adjusted, settings, draw)
     return int(ids[np.searchsorted(cumulative, draw, side="right")])
-
-
-def cumulative_distribution(
-    logits: np.ndarray, settings: SamplingSettings
-) -> tuple[np.ndarray, np.ndarray]:
-    ids, probabilities = filtered_distribution(logits, settings)
-    cumulative = np.cumsum(probabilities)
-    return ids, cumulative / cumulative[-1]
 
 
 def choice_is_clear(
@@ -143,8 +180,8 @@ def choice_is_clear(
     logits = adjusted_logits(logits, seen_ids, settings)
     if settings.temperature == 0:
         return top_margin(logits) > margin
-    ids, cumulative = cumulative_distribution(logits, settings)
     draw = uniform(settings.seed, token_index)
+    ids, cumulative = cumulative_distribution(logits, settings, draw)
     choice = int(np.searchsorted(cumulative, draw, side="right"))
     largest_mass_shift = margin / (4 * settings.temperature)
     if choice > 0 and (
