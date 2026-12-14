@@ -25,6 +25,11 @@ PROMPT = (
 STARTUP_REPEATS = 5
 
 
+def fixed_prompt(codec: TextCodec, length: int) -> list[int]:
+    passage_ids = codec.encode(PROMPT)
+    return (passage_ids * (length // len(passage_ids) + 1))[:length]
+
+
 def timed_generation(
     backend: Backend,
     codec: TextCodec,
@@ -134,9 +139,7 @@ def main() -> None:
     weights = read_weights(arguments.backend, directory / WEIGHTS_NAME, spec)
     backend = open_backend(arguments.backend, spec, weights, settings.gpu)
     del weights
-    passage_ids = codec.encode(PROMPT)
-    repeats = arguments.input_length // len(passage_ids) + 1
-    prompt_ids = (passage_ids * repeats)[: arguments.input_length]
+    prompt_ids = fixed_prompt(codec, arguments.input_length)
 
     def generate_once() -> dict:
         return timed_generation(

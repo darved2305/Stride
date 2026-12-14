@@ -2,7 +2,8 @@ import json
 
 import pytest
 
-from bench.generate import same_tokens, summarize_runs
+from bench.baselines import combine, summarize_llama
+from bench.generate import fixed_prompt, same_tokens, summarize_runs
 from bench.manifest import Measurement, measure, summarize, write_run
 
 
@@ -95,3 +96,35 @@ def test_timed_out_runs_are_compared_over_their_common_tokens():
     assert same_tokens([1, 2, 3], [1, 2])
     assert same_tokens([1, 2], [1, 2, 3])
     assert not same_tokens([1, 2, 3], [1, 4])
+
+
+def test_fixed_prompt_has_the_requested_length():
+    class WordCodec:
+        def encode(self, text):
+            return list(range(7))
+
+    assert fixed_prompt(WordCodec(), 5) == [0, 1, 2, 3, 4]
+    assert fixed_prompt(WordCodec(), 14) == [*range(7), *range(7)]
+    assert len(fixed_prompt(WordCodec(), 100)) == 100
+
+
+def test_llama_summary_uses_its_fastest_batch_size():
+    prompt = [
+        {"samples_ns": [300, 500, 400], "n_ubatch": 512, "build_commit": "abc"},
+        {"samples_ns": [100, 900, 200], "n_ubatch": 2048, "build_commit": "abc"},
+    ]
+    result = summarize_llama(prompt, [{"samples_ns": [40, 80, 60]}], length=20, tokens=10)
+    assert result["batch"] == 2048
+    assert result["summary"]["first_token_milliseconds"] == 200 / 1e6
+    assert result["summary"]["prefill_tokens_per_second"] == 1e8
+    assert result["summary"]["decode_milliseconds_per_token"] == 6 / 1e6
+
+
+def test_rounds_are_combined_by_their_median():
+    rounds = [
+        {"summary": {"first_token_milliseconds": first, "decode_milliseconds_per_token": decode}}
+        for first, decode in ((3, 9), (1, 7), (2, 8))
+    ]
+    combined = combine(rounds)
+    assert combined["first_token_milliseconds"] == {"median": 2, "rounds": [3, 1, 2]}
+    assert combined["decode_milliseconds_per_token"]["median"] == 8
