@@ -17,6 +17,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 MAX_FP16_NORMALIZED_RMS = 0.01
+MAX_FP32_NORMALIZED_RMS = 2e-4
 IDS = [5, 61, 0, 17, 17, 42, 3, 8, 8, 30]
 
 
@@ -252,3 +253,40 @@ def test_every_final_chunk_size_is_supported(
     expected = reference.score(ids, reference.create_cache(60), prompt_tokens)
     error = np.sqrt(np.mean((actual - expected) ** 2) / np.mean(expected**2))
     assert error <= MAX_FP16_NORMALIZED_RMS
+
+
+@pytest.mark.parametrize(
+    ("query_heads", "kv_heads", "width"), [(14, 2, 64), (4, 2, 8), (2, 1, 16), (3, 3, 24)]
+)
+@pytest.mark.parametrize(("block_rows", "block_keys"), [(8, 8), (8, 32), (16, 16), (24, 64)])
+def test_fused_prompt_attention_matches_the_reference(
+    query_heads, kv_heads, width, block_rows, block_keys
+):
+    spec = ModelSpec(
+        layers=2,
+        channels=query_heads * width,
+        intermediate_channels=40,
+        query_heads=query_heads,
+        kv_heads=kv_heads,
+        vocabulary_rows=50,
+        max_positions=300,
+        norm_epsilon=1e-6,
+        rope_base=10000.0,
+        stop_ids=(),
+    )
+    weights = random_model(spec)
+    settings = GpuSettings(
+        prompt_rows_per_submission=97,
+        direct_rows=4,
+        prompt_attention_rows=block_rows,
+        prompt_attention_keys=block_keys,
+    )
+    backend = open_backend("metal-fp32", spec, weights, settings)
+    reference = open_backend("numpy", spec, weights)
+    ids = np.random.default_rng(width).integers(0, 50, 260)
+    cache, reference_cache = backend.create_cache(260), reference.create_cache(260)
+    for part in (ids[:5], ids[5:150], ids[150:151], ids[151:]):
+        actual = backend.score(part, cache, len(part))
+        expected = reference.score(part, reference_cache, len(part))
+        error = np.sqrt(np.mean((actual - expected) ** 2) / np.mean(expected**2))
+        assert error <= MAX_FP32_NORMALIZED_RMS

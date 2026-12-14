@@ -155,3 +155,153 @@ kernel void join_heads(device const float* heads [[buffer(0)]],
     output[position.y * grid.x + position.x] =
         stored(heads[row * shape.head_width + channel] / totals[row]);
 }
+
+constant uint kHeadTiles = HEAD_VECTORS >= 2 ? HEAD_VECTORS / 2 : 1;
+
+kernel void attend_prompt(device const float* q [[buffer(0)]],
+                          device const float* k [[buffer(1)]],
+                          device const stored* v [[buffer(2)]],
+                          device stored* output [[buffer(3)]],
+                          constant AttentionShape& shape [[buffer(4)]],
+                          constant uint& rows [[buffer(5)]],
+                          threadgroup float* memory [[threadgroup(0)]],
+                          uint2 block [[threadgroup_position_in_grid]],
+                          uint2 blocks [[threadgroups_per_grid]],
+                          uint2 thread_position [[thread_position_in_threadgroup]],
+                          uint2 group_size [[threads_per_threadgroup]],
+                          uint group [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint lanes [[threads_per_simdgroup]]) {
+    const uint width = kHeadTiles * 8;
+    const uint thread_index = thread_position.x;
+    const uint threads = group_size.x;
+    const uint heads_per_group = shape.query_heads / shape.kv_heads;
+    const uint kv_head = block.y;
+    const uint query_head = kv_head * heads_per_group + group % heads_per_group;
+    const uint group_row = group / heads_per_group * 8;
+    const uint first_row = (blocks.x - 1 - block.x) * PROMPT_QUERY_BLOCK;
+    const uint cache_offset = kv_head * shape.capacity_tokens * width;
+    const uint row_stride = shape.query_heads * width;
+    threadgroup float* key_tile = memory;
+    threadgroup float* value_tile = key_tile + PROMPT_KEY_BLOCK * width;
+    threadgroup float* scores =
+        value_tile + PROMPT_KEY_BLOCK * width + group * (8 * PROMPT_KEY_BLOCK + 64);
+    threadgroup float* diagonal = scores + 8 * PROMPT_KEY_BLOCK;
+
+    const uint lanes_per_row = lanes / 8;
+    const uint row_in_group = lane / lanes_per_row;
+    const uint columns_per_lane = PROMPT_KEY_BLOCK / lanes_per_row;
+    const uint first_column = lane % lanes_per_row * columns_per_lane;
+    const uint query_position = shape.cached_tokens + first_row + group_row + row_in_group;
+    const uint visible_keys = shape.cached_tokens + min(first_row + PROMPT_QUERY_BLOCK, rows);
+
+    for (uint index = lane; index < 64; index += lanes) {
+        diagonal[index] = index % 9 == 0 ? rsqrt(float(width)) : 0;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 scale_rows;
+    simdgroup_load(scale_rows, diagonal, 8);
+    device const float* query_rows = q + (first_row + group_row) * row_stride + query_head * width;
+    simdgroup_float8x8 query[kHeadTiles];
+    simdgroup_float8x8 attended[kHeadTiles];
+    for (uint tile = 0; tile < kHeadTiles; ++tile) {
+        simdgroup_float8x8 loaded;
+        simdgroup_load(loaded, query_rows + tile * 8, row_stride);
+        simdgroup_multiply(query[tile], scale_rows, loaded);
+        attended[tile] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    }
+    float largest = -MAXFLOAT;
+    float total = 0;
+
+    for (uint first_key = 0; first_key < visible_keys; first_key += PROMPT_KEY_BLOCK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint index = thread_index; index < PROMPT_KEY_BLOCK * width; index += threads) {
+            const uint key = first_key + index / width;
+            const uint source = cache_offset + key * width + index % width;
+            const bool present = key < visible_keys;
+            key_tile[index] = present ? k[source] : 0;
+            value_tile[index] = present ? float(v[source]) : 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint block_column = 0; block_column < PROMPT_KEY_BLOCK / 8; ++block_column) {
+            simdgroup_float8x8 block_scores = make_filled_simdgroup_matrix<float, 8, 8>(0);
+            for (uint tile = 0; tile < kHeadTiles; ++tile) {
+                simdgroup_float8x8 transposed_keys;
+                simdgroup_load(transposed_keys,
+                               key_tile + block_column * 8 * width + tile * 8, width, 0, true);
+                simdgroup_multiply_accumulate(block_scores, query[tile], transposed_keys,
+                                              block_scores);
+            }
+            simdgroup_store(block_scores, scores + block_column * 8, PROMPT_KEY_BLOCK);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup float* row_scores = scores + row_in_group * PROMPT_KEY_BLOCK;
+        float block_largest = largest;
+        for (uint column = first_column; column < first_column + columns_per_lane; ++column) {
+            if (first_key + column <= query_position) {
+                block_largest = max(block_largest, row_scores[column]);
+            }
+        }
+        for (uint offset = 1; offset < lanes_per_row; offset <<= 1) {
+            block_largest = max(block_largest, simd_shuffle_xor(block_largest, offset));
+        }
+        float block_total = 0;
+        for (uint column = first_column; column < first_column + columns_per_lane; ++column) {
+            const float weight = first_key + column <= query_position
+                                     ? exp(row_scores[column] - block_largest)
+                                     : 0;
+            row_scores[column] = weight;
+            block_total += weight;
+        }
+        for (uint offset = 1; offset < lanes_per_row; offset <<= 1) {
+            block_total += simd_shuffle_xor(block_total, offset);
+        }
+        const float rescale = exp(largest - block_largest);
+        total = total * rescale + block_total;
+        largest = block_largest;
+        if (first_column == 0) {
+            diagonal[row_in_group * 9] = rescale;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 rescale_rows;
+        simdgroup_load(rescale_rows, diagonal, 8);
+        for (uint tile = 0; tile < kHeadTiles; ++tile) {
+            simdgroup_float8x8 scaled;
+            simdgroup_multiply(scaled, rescale_rows, attended[tile]);
+            attended[tile] = scaled;
+        }
+        for (uint block_column = 0; block_column < PROMPT_KEY_BLOCK / 8; ++block_column) {
+            simdgroup_float8x8 weights;
+            simdgroup_load(weights, scores + block_column * 8, PROMPT_KEY_BLOCK);
+            for (uint tile = 0; tile < kHeadTiles; ++tile) {
+                simdgroup_float8x8 values;
+                simdgroup_load(values, value_tile + block_column * 8 * width + tile * 8, width);
+                simdgroup_multiply_accumulate(attended[tile], weights, values, attended[tile]);
+            }
+        }
+    }
+
+    if (first_column == 0) {
+        diagonal[row_in_group * 9] = 1 / total;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 normalize;
+    simdgroup_load(normalize, diagonal, 8);
+    for (uint tile = 0; tile < kHeadTiles; ++tile) {
+        simdgroup_float8x8 normalized;
+        simdgroup_multiply(normalized, normalize, attended[tile]);
+        simdgroup_store(normalized, scores, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint index = lane; index < 64; index += lanes) {
+            const uint row = first_row + group_row + index / 8;
+            if (row < rows) {
+                output[row * row_stride + query_head * width + tile * 8 + index % 8] =
+                    stored(scores[index]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

@@ -20,6 +20,7 @@ namespace stride::metal {
 namespace {
 
 constexpr std::size_t kMemoryAlignment = 16;
+constexpr std::size_t kMatrixSide = 8;
 constexpr std::size_t kMaxRowsPerKernel = 8;
 constexpr float kLargestInt8 = 127;
 constexpr std::uint32_t kEveryLayerFinite = std::numeric_limits<std::uint32_t>::max();
@@ -150,6 +151,9 @@ struct Model::State {
     id<MTLComputePipelineState> rotate;
     id<MTLComputePipelineState> append_keys_and_values;
     id<MTLComputePipelineState> attend_rows;
+    id<MTLComputePipelineState> attend_prompt;
+    std::size_t prompt_attention_bytes = 0;
+    bool fused_prompt_attention = false;
     id<MTLComputePipelineState> split_queries;
     id<MTLComputePipelineState> causal_weights;
     id<MTLComputePipelineState> join_heads;
@@ -266,7 +270,11 @@ std::size_t group_threads(id<MTLComputePipelineState> pipeline, std::size_t want
            width;
 }
 
-std::size_t submission_rows(const Tuning& tuning, std::size_t visible_tokens) {
+std::size_t submission_rows(const Tuning& tuning, bool fused_attention,
+                            std::size_t visible_tokens) {
+    if (fused_attention) {
+        return tuning.prompt_rows_per_submission;
+    }
     return std::clamp<std::size_t>(
         tuning.attention_score_bytes / (visible_tokens * sizeof(float)), 1,
         tuning.prompt_rows_per_submission);
@@ -280,20 +288,25 @@ std::size_t heads_per_tile(const ModelShape& shape, const Tuning& tuning, std::s
 }
 
 ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, Precision precision,
+                       bool fused_attention,
                        std::size_t rows, std::size_t visible_tokens) {
     const std::size_t channels = checked_product(rows, shape.channels);
     const std::size_t kv_channels = checked_product(rows, shape.kv_channels());
     const std::size_t intermediate =
         (checked_product(rows, shape.intermediate_channels) + 3) / 4 * 4;
-    const std::size_t batched_channels = rows == 1 ? 0 : channels;
+    const bool materialized_scores = rows > 1 && !fused_attention;
+    const std::size_t batched_channels = materialized_scores ? channels : 0;
     const std::size_t scores =
-        rows == 1 ? 0
+        !materialized_scores ? 0
                   : checked_product(heads_per_tile(shape, tuning, rows, visible_tokens) * rows,
                                     visible_tokens);
     std::vector<Lifetime> lifetimes(kSlotCount);
     lifetimes[kHidden] = {channels, kInputNorm, kFinal};
     lifetimes[kNormalized] = {channels, kInputNorm, kProjectQkv};
-    lifetimes[kQ] = {channels, kProjectQkv, kAttend};
+    const std::size_t block_rows = tuning.prompt_attention_rows;
+    const std::size_t query_rows =
+        fused_attention && rows > 1 ? (rows + block_rows - 1) / block_rows * block_rows : rows;
+    lifetimes[kQ] = {checked_product(query_rows, shape.channels), kProjectQkv, kAttend};
     lifetimes[kK] = {kv_channels, kProjectQkv, kAppend};
     lifetimes[kV] = {kv_channels, kProjectQkv, kAppend};
     lifetimes[kAttended] = {channels, kAttend, kProjectAttention};
@@ -306,7 +319,7 @@ ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, Precision 
     lifetimes[kQueryHeads] = {batched_channels, kAttend, kAttend};
     lifetimes[kScores] = {scores, kAttend, kAttend};
     lifetimes[kWeights] = {scores, kAttend, kAttend};
-    lifetimes[kTotals] = {rows == 1 ? 0 : checked_product(rows, shape.query_heads), kAttend,
+    lifetimes[kTotals] = {!materialized_scores ? 0 : checked_product(rows, shape.query_heads), kAttend,
                           kAttend};
     lifetimes[kAttendedHeads] = {batched_channels, kAttend, kAttend};
     if (precision == Precision::int8 && rows > tuning.direct_rows) {
@@ -332,7 +345,9 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     }
     if (tuning.prompt_rows_per_submission == 0 || tuning.attention_score_bytes == 0 ||
         tuning.decode_threads_per_head == 0 || tuning.quantized_group == 0 ||
-        tuning.quantized_group % 4 != 0 || tuning.direct_rows == 0 || !(tuning.working_set_fraction > 0) ||
+        tuning.quantized_group % 4 != 0 || tuning.direct_rows == 0 ||
+        tuning.prompt_attention_rows == 0 || tuning.prompt_attention_rows % kMatrixSide != 0 ||
+        tuning.prompt_attention_keys == 0 || tuning.prompt_attention_keys % kMatrixSide != 0 || !(tuning.working_set_fraction > 0) ||
         tuning.working_set_fraction > 1) {
         throw std::invalid_argument("GPU tuning values are out of range");
     }
@@ -347,7 +362,9 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
         @"stored" : storage == Precision::float32 ? @"float" : @"half",
         @"QUANTIZED_GROUP" : @(tuning.quantized_group),
         @"MAX_DIRECT_ROWS" : @(kMaxRowsPerKernel),
-        @"HEAD_VECTORS" : @(shape.head_width() / 4)
+        @"HEAD_VECTORS" : @(shape.head_width() / 4),
+        @"PROMPT_QUERY_BLOCK" : @(tuning.prompt_attention_rows),
+        @"PROMPT_KEY_BLOCK" : @(tuning.prompt_attention_keys)
     };
     NSError* error = nil;
     library = [device newLibraryWithSource:@(kShaderSource) options:options error:&error];
@@ -368,6 +385,19 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     rotate = pipeline(@"rotate");
     append_keys_and_values = pipeline(@"append_keys_and_values");
     attend_rows = pipeline(@"attend_rows");
+    attend_prompt = pipeline(@"attend_prompt");
+    const std::size_t width = shape.head_width();
+    const std::size_t simdgroups =
+        shape.query_heads / shape.kv_heads * tuning.prompt_attention_rows / kMatrixSide;
+    const std::size_t key_block = tuning.prompt_attention_keys;
+    const std::size_t lanes = attend_prompt.threadExecutionWidth;
+    prompt_attention_bytes =
+        (2 * key_block * width + simdgroups * (kMatrixSide * key_block + kMatrixSide * kMatrixSide)) *
+        sizeof(float);
+    fused_prompt_attention = width % kMatrixSide == 0 && lanes % kMatrixSide == 0 &&
+                             key_block % (lanes / kMatrixSide) == 0 &&
+                             prompt_attention_bytes <= device.maxThreadgroupMemoryLength &&
+                             simdgroups * lanes <= attend_prompt.maxTotalThreadsPerThreadgroup;
     split_queries = pipeline(@"split_queries");
     causal_weights = pipeline(@"causal_weights");
     join_heads = pipeline(@"join_heads");
@@ -489,7 +519,7 @@ id<MTLComputePipelineState> Model::State::pipeline(NSString* name,
 }
 
 void Model::State::prepare(std::size_t rows, std::size_t visible_tokens) {
-    plan = plan_scratch(shape, tuning, precision, rows, visible_tokens);
+    plan = plan_scratch(shape, tuning, precision, fused_prompt_attention, rows, visible_tokens);
     grow(scratch, checked_product(plan.capacity_elements, sizeof(float)));
 }
 
@@ -724,6 +754,23 @@ Tensor matrix_at(const Tensor& tensor, std::size_t element_offset, std::size_t e
 }
 
 template <typename State>
+void encode_prompt_attention(const State& state, Submission& submission, const Tensor& q,
+                             const Tensor& keys, const Tensor& values, const Tensor& attended,
+                             const AttentionShape& shape) {
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(state.attend_prompt);
+    bind(encoder, {q, keys, values, attended});
+    bind_value(encoder, shape, 4);
+    bind_value(encoder, narrow(q.rows), 5);
+    [encoder setThreadgroupMemoryLength:state.prompt_attention_bytes atIndex:0];
+    const std::size_t block_rows = state.tuning.prompt_attention_rows;
+    const std::size_t threads = shape.query_heads / shape.kv_heads * block_rows / kMatrixSide *
+                                state.attend_prompt.threadExecutionWidth;
+    [encoder dispatchThreadgroups:MTLSizeMake((q.rows + block_rows - 1) / block_rows,
+                                              shape.kv_heads, 1)
+            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+}
+
+template <typename State>
 void encode_batched_attention(State& state, Submission& submission, const Tensor& q,
                               const Tensor& keys, const Tensor& values, const Tensor& attended,
                               const AttentionShape& shape) {
@@ -814,7 +861,7 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
                                     std::to_string(cache.capacity_tokens_) + " cached tokens");
     }
     if (record &&
-        ids.size() > submission_rows(state.tuning, cache.committed_tokens_ + ids.size())) {
+        ids.size() > submission_rows(state.tuning, state.fused_prompt_attention, cache.committed_tokens_ + ids.size())) {
         throw std::invalid_argument("too many rows to record activations");
     }
     for (const std::int64_t id : ids) {
@@ -837,7 +884,7 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
         };
 
         const std::size_t rows_per_submission =
-            submission_rows(state.tuning, cache.committed_tokens_ + ids.size());
+            submission_rows(state.tuning, state.fused_prompt_attention, cache.committed_tokens_ + ids.size());
         const std::size_t largest_chunk = std::min(rows_per_submission, ids.size());
         state.prepare(largest_chunk, cache.committed_tokens_ + ids.size());
         state.prepare_inputs(ids.size());
@@ -923,8 +970,13 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
                     encode_direct_attention(state, submission, q, keys, values, attended,
                                                 attention);
                 } else {
-                    encode_batched_attention(state, submission, q, keys, values, attended,
+                    if (state.fused_prompt_attention) {
+                        encode_prompt_attention(state, submission, q, keys, values, attended,
+                                                attention);
+                    } else {
+                        encode_batched_attention(state, submission, q, keys, values, attended,
                                              attention);
+                    }
                 }
                 const Tensor attention_output = state.slot(kAttentionOutput, rows, channels);
                 encode_projection(state, submission, attended, weights.o_weight, attention_output);

@@ -17,11 +17,13 @@ def require_positive_integers(settings: object, names: tuple[str, ...]) -> None:
 
 @dataclass(frozen=True)
 class GpuSettings:
-    prompt_rows_per_submission: int = 512
+    prompt_rows_per_submission: int = 2048
     attention_score_bytes: int = 8 << 20
     decode_threads_per_head: int = 128
     quantized_group: int = 128
     direct_rows: int = 24
+    prompt_attention_rows: int = 8
+    prompt_attention_keys: int = 32
     working_set_fraction: float = 0.75
 
     def __post_init__(self):
@@ -33,8 +35,13 @@ class GpuSettings:
                 "decode_threads_per_head",
                 "quantized_group",
                 "direct_rows",
+                "prompt_attention_rows",
+                "prompt_attention_keys",
             ),
         )
+        for name in ("prompt_attention_rows", "prompt_attention_keys"):
+            if getattr(self, name) % 8:
+                raise SettingsError(f"{name} must be a multiple of 8")
         if self.quantized_group % 4:
             raise SettingsError("quantized_group must be a multiple of 4")
         fraction = self.working_set_fraction

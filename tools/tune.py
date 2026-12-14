@@ -12,7 +12,8 @@ from stride.manifest import WEIGHTS_NAME, verify_snapshot
 from stride.runtime import open_backend
 from stride.settings import GpuSettings, RuntimeSettings, save_settings
 
-PROMPT_ROW_CANDIDATES = (64, 128, 256, 512, 1024)
+PROMPT_ROW_CANDIDATES = (256, 512, 1024, 2048)
+ATTENTION_BLOCK_CANDIDATES = (8, 16, 32, 64)
 SCORE_BYTE_CANDIDATES = tuple(size << 20 for size in (2, 4, 8, 16, 32, 64))
 DECODE_THREAD_CANDIDATES = (32, 64, 128, 256, 512)
 MINIMUM_GAIN = 0.02
@@ -75,6 +76,8 @@ def main() -> None:
     for field, candidates, phase in (
         ("attention_score_bytes", SCORE_BYTE_CANDIDATES, 0),
         ("prompt_rows_per_submission", PROMPT_ROW_CANDIDATES, 0),
+        ("prompt_attention_rows", ATTENTION_BLOCK_CANDIDATES, 0),
+        ("prompt_attention_keys", ATTENTION_BLOCK_CANDIDATES, 0),
         ("decode_threads_per_head", DECODE_THREAD_CANDIDATES, 1),
     ):
         settings = fastest(
