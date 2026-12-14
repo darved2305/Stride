@@ -162,7 +162,14 @@ void bind_metal(py::module_& module) {
         .def_readonly("gpu_seconds", &StepTiming::gpu_seconds)
         .def_readonly("gpu_span_seconds", &StepTiming::gpu_span_seconds)
         .def_readonly("wall_seconds", &StepTiming::wall_seconds)
-        .def_readonly("submissions", &StepTiming::submissions);
+        .def_readonly("submissions", &StepTiming::submissions)
+        .def_property_readonly("stage_gpu_seconds", [](const StepTiming& timing) {
+            py::dict stages;
+            for (const auto& [name, seconds] : timing.stage_gpu_seconds) {
+                stages[py::str(name)] = seconds;
+            }
+            return stages;
+        });
 
     py::class_<KeyValueCache>(module, "MetalKeyValueCache")
         .def("truncate", &KeyValueCache::truncate, py::arg("tokens"))
@@ -196,7 +203,8 @@ void bind_metal(py::module_& module) {
         .def("score", &score<Model, KeyValueCache>, py::arg("ids").noconvert(), py::arg("cache"),
              py::arg("record"), py::arg("logit_rows"))
         .def("device_info", &Model::device_info)
-        .def_property_readonly("last_step", &Model::last_step);
+        .def_property_readonly("last_step", &Model::last_step)
+        .def_property("profiling", &Model::profiling, &Model::set_profiling);
 }
 #endif
 

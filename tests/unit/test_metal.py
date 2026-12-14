@@ -311,3 +311,27 @@ def test_step_timing_describes_the_last_forward(toy_spec, toy_weights):
     with pytest.raises(ValueError):
         backend.forward([10_000], cache)
     assert backend.model.last_step.submissions == step.submissions
+
+
+@pytest.mark.parametrize("precision", ["metal", "metal-int8"])
+def test_profiling_splits_gpu_time_without_changing_logits(precision, toy_spec, toy_weights):
+    backend = open_backend(precision, toy_spec, toy_weights, GpuSettings(direct_rows=2))
+    plain = backend.forward(IDS, backend.create_cache(len(IDS)))
+    assert backend.model.last_step.stage_gpu_seconds == {}
+    backend.model.profiling = True
+    profiled = backend.forward(IDS, backend.create_cache(len(IDS)))
+    timing = backend.model.last_step
+    np.testing.assert_array_equal(profiled, plain)
+    assert list(timing.stage_gpu_seconds) == [
+        "embedding",
+        "query_key_value",
+        "attention",
+        "attention_projection",
+        "feed_forward",
+        "head",
+    ]
+    assert all(seconds > 0 for seconds in timing.stage_gpu_seconds.values())
+    assert sum(timing.stage_gpu_seconds.values()) == pytest.approx(timing.gpu_seconds)
+    backend.model.profiling = False
+    backend.forward(IDS, backend.create_cache(len(IDS)))
+    assert backend.model.last_step.stage_gpu_seconds == {}

@@ -6,6 +6,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "stride/model.hpp"
@@ -40,6 +41,7 @@ struct StepTiming {
     double gpu_span_seconds = 0;
     double wall_seconds = 0;
     std::size_t submissions = 0;
+    std::vector<std::pair<std::string, double>> stage_gpu_seconds;
 };
 
 class Model;
@@ -78,6 +80,8 @@ public:
                                const Recorder& record, std::size_t logit_rows = 1);
     DeviceInfo device_info() const;
     StepTiming last_step() const;
+    bool profiling() const;
+    void set_profiling(bool enabled);
 
 private:
     struct State;

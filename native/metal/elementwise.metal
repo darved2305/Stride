@@ -14,15 +14,22 @@ kernel void add_bias(device float* values [[buffer(0)]],
     values[position.y * channels + position.x] += float(bias[position.x]);
 }
 
-kernel void silu_product(device const packed_float4* gate [[buffer(0)]],
-                         device const packed_float4* up [[buffer(1)]],
-                         device packed_vec<stored, 4>* activated [[buffer(2)]],
-                         uint index [[thread_position_in_grid]]) {
-    const float4 x = float4(gate[index]);
-    const float4 decay = exp(-fabs(x));
-    const float4 values = select(x * decay, x, x >= 0) / (1 + decay) * float4(up[index]);
-    activated[index] = packed_vec<stored, 4>(vec<stored, 4>(values));
+template <typename Input, bool kStoredInput>
+kernel void silu_product(device const Input* gate_up [[buffer(0)]],
+                         device stored* activated [[buffer(1)]],
+                         constant uint& width [[buffer(2)]],
+                         uint2 position [[thread_position_in_grid]]) {
+    device const Input* row = gate_up + position.y * 2 * width;
+    const float x = float(row[position.x]);
+    const float decay = exp(-fabs(x));
+    const float value = select(x * decay, x, x >= 0) / (1 + decay) * float(row[width + position.x]);
+    activated[position.y * width + position.x] = stored(value);
 }
+
+template [[host_name("silu_product")]] kernel void silu_product<float, false>(
+    device const float*, device stored*, constant uint&, uint2);
+template [[host_name("silu_product_stored")]] kernel void silu_product<stored, true>(
+    device const stored*, device stored*, constant uint&, uint2);
 
 kernel void add_residual(device float* hidden [[buffer(0)]],
                          device const float* delta [[buffer(1)]],
