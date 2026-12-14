@@ -15,7 +15,11 @@ def command(manifest_path, *arguments):
 
 def run(manifest_path, *arguments, stdin=b""):
     return subprocess.run(
-        command(manifest_path, *arguments), input=stdin, capture_output=True, timeout=120
+        command(manifest_path, *arguments),
+        input=stdin,
+        capture_output=True,
+        timeout=120,
+        check=False,
     )
 
 
@@ -105,7 +109,7 @@ def test_interrupt_exits_cleanly(manifest_path):
 @pytest.mark.parametrize("redirection", ["--prompt - <&-", "--prompt A >&-"])
 def test_closed_standard_stream_is_reported(manifest_path, redirection):
     line = shlex.join(command(manifest_path)) + " " + redirection
-    result = subprocess.run(line, shell=True, capture_output=True, timeout=120)
+    result = subprocess.run(line, shell=True, capture_output=True, timeout=120, check=False)
     assert result.returncode == 2
     assert result.stderr.startswith(b"invalid input:")
 
