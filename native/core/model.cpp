@@ -68,47 +68,6 @@ ArenaPlan plan_layer(const ModelShape& shape, std::size_t rows, std::size_t capa
     return plan_arena(lifetimes);
 }
 
-void copy_rows(ConstMatrix source, Matrix destination) {
-    for (std::size_t row = 0; row < source.extent(0); ++row) {
-        std::copy_n(source.row(row), source.extent(1), destination.row(row));
-    }
-}
-
-}
-
-KeyValueCache::KeyValueCache(const ModelShape& shape, std::size_t capacity_tokens)
-    : shape_(shape), capacity_tokens_(capacity_tokens) {
-    shape.validate();
-    if (capacity_tokens == 0 || capacity_tokens > shape.max_positions) {
-        throw std::invalid_argument("cache capacity must be between 1 and " +
-                                    std::to_string(shape.max_positions) + " tokens");
-    }
-    storage_ = Buffer(checked_product(checked_product(2 * shape.layers, shape.kv_channels()),
-                                      capacity_tokens));
-}
-
-void KeyValueCache::truncate(std::size_t tokens) {
-    const std::scoped_lock lock(in_use_);
-    if (tokens > committed_tokens_) {
-        throw std::invalid_argument("cannot keep more tokens than the cache holds");
-    }
-    committed_tokens_ = tokens;
-}
-
-Matrix KeyValueCache::head_storage(std::size_t layer, std::size_t kind, std::size_t head,
-                                   std::size_t tokens) {
-    const std::size_t head_elements = capacity_tokens_ * shape_.head_width();
-    const std::size_t index = (2 * layer + kind) * shape_.kv_heads + head;
-    return {storage_.span().subspan(index * head_elements, head_elements),
-            {tokens, shape_.head_width()}};
-}
-
-Matrix KeyValueCache::keys(std::size_t layer, std::size_t head, std::size_t tokens) {
-    return head_storage(layer, 0, head, tokens);
-}
-
-Matrix KeyValueCache::values(std::size_t layer, std::size_t head, std::size_t tokens) {
-    return head_storage(layer, 1, head, tokens);
 }
 
 Model::Model(const ModelShape& shape, ModelWeights weights, cpu::Kernels kernels)
@@ -127,15 +86,15 @@ Matrix Model::slot(std::size_t index, std::size_t rows, std::size_t columns) {
     return {arena_.slot(index), {rows, columns}};
 }
 
-void Model::attend(std::size_t layer, Matrix q, KeyValueCache& cache, Matrix attended) {
+void Model::attend(std::size_t layer, Matrix q, SequenceCache& cache, Matrix attended) {
     const std::size_t rows = q.extent(0);
     const std::size_t width = shape_.head_width();
-    const std::size_t visible_tokens = cache.committed_tokens_ + rows;
+    const std::size_t visible_tokens = cache.committed_tokens() + rows;
     const std::size_t queries_per_kv_head = shape_.query_heads / shape_.kv_heads;
     const std::span<float> scores = arena_.slot(kScores);
     for (std::size_t kv_head = 0; kv_head < shape_.kv_heads; ++kv_head) {
-        const Matrix k = cache.keys(layer, kv_head, visible_tokens);
-        const Matrix v = cache.values(layer, kv_head, visible_tokens);
+        const ConstMatrix k = cache.keys(layer, kv_head, visible_tokens);
+        const ConstMatrix v = cache.values(layer, kv_head, visible_tokens);
         const std::size_t first_head = kv_head * queries_per_kv_head;
         if (rows == 1) {
             const std::size_t group_channels = queries_per_kv_head * width;
@@ -155,13 +114,11 @@ void Model::attend(std::size_t layer, Matrix q, KeyValueCache& cache, Matrix att
     }
 }
 
-void Model::run_layer(std::size_t layer, std::size_t rows, KeyValueCache& cache,
+void Model::run_layer(std::size_t layer, std::size_t rows, SequenceCache& cache,
                       const Recorder& record) {
     const LayerWeights& weights = weights_.layers[layer];
     const std::size_t channels = shape_.channels;
     const std::size_t width = shape_.head_width();
-    const std::size_t cached_tokens = cache.committed_tokens_;
-    const std::size_t visible_tokens = cached_tokens + rows;
     const Matrix hidden = slot(kHidden, rows, channels);
     const Matrix cosines = slot(kCosines, rows, width / 2);
     const Matrix sines = slot(kSines, rows, width / 2);
@@ -189,10 +146,8 @@ void Model::run_layer(std::size_t layer, std::size_t rows, KeyValueCache& cache,
     observe("k_rotated", k);
     observe("v", v);
     for (std::size_t head = 0; head < shape_.kv_heads; ++head) {
-        copy_rows(k.slice(1, head * width, width),
-                  cache.keys(layer, head, visible_tokens).slice(0, cached_tokens, rows));
-        copy_rows(v.slice(1, head * width, width),
-                  cache.values(layer, head, visible_tokens).slice(0, cached_tokens, rows));
+        cache.append(layer, head, k.slice(1, head * width, width),
+                     v.slice(1, head * width, width));
     }
     arena_.finish_step(kRotateAndAppend);
 
@@ -233,7 +188,7 @@ void Model::run_layer(std::size_t layer, std::size_t rows, KeyValueCache& cache,
     }
 }
 
-std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCache& cache,
+std::vector<float> Model::forward(std::span<const std::int64_t> ids, SequenceCache& cache,
                                   const Recorder& record, std::size_t logit_rows) {
     const std::scoped_lock lock(arena_in_use_, cache.in_use_);
     const std::size_t rows = ids.size();
@@ -246,10 +201,11 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
     if (cache.shape_ != shape_) {
         throw std::invalid_argument("cache belongs to a different model shape");
     }
-    if (rows > cache.capacity_tokens_ - cache.committed_tokens_) {
+    const std::size_t cached_tokens = cache.committed_tokens();
+    if (rows > cache.capacity_tokens() - cached_tokens) {
         throw std::invalid_argument(std::to_string(rows) + " rows do not fit after " +
-                                    std::to_string(cache.committed_tokens_) + " of " +
-                                    std::to_string(cache.capacity_tokens_) + " cached tokens");
+                                    std::to_string(cached_tokens) + " of " +
+                                    std::to_string(cache.capacity_tokens()) + " cached tokens");
     }
     for (const std::int64_t id : ids) {
         if (id < 0 || static_cast<std::size_t>(id) >= shape_.vocabulary_rows) {
@@ -257,14 +213,28 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
         }
     }
 
-    arena_.prepare(plan_layer(shape_, rows, cache.capacity_tokens_));
+    cache.begin_step(rows);
+    try {
+        std::vector<float> logits = run(ids, cache, record, logit_rows);
+        cache.finish_step(true);
+        return logits;
+    } catch (...) {
+        cache.finish_step(false);
+        throw;
+    }
+}
+
+std::vector<float> Model::run(std::span<const std::int64_t> ids, SequenceCache& cache,
+                              const Recorder& record, std::size_t logit_rows) {
+    const std::size_t rows = ids.size();
+    arena_.prepare(plan_layer(shape_, rows, cache.capacity_tokens()));
     const std::size_t channels = shape_.channels;
     const Matrix hidden = slot(kHidden, rows, channels);
     for (std::size_t row = 0; row < rows; ++row) {
         std::copy_n(weights_.embedding.matrix().row(static_cast<std::size_t>(ids[row])), channels,
                     hidden.row(row));
     }
-    cpu::rotary_phases(cache.committed_tokens_, shape_.rope_base,
+    cpu::rotary_phases(cache.committed_tokens(), shape_.rope_base,
                        slot(kCosines, rows, shape_.head_width() / 2),
                        slot(kSines, rows, shape_.head_width() / 2));
     if (record) {
@@ -285,7 +255,6 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
     std::vector<float> logits(checked_product(logit_rows, shape_.vocabulary_rows));
     cpu::project(kernels_, normalized, weights_.embedding.matrix(), {},
                  Matrix(logits, {logit_rows, shape_.vocabulary_rows}));
-    cache.committed_tokens_ += rows;
     return logits;
 }
 

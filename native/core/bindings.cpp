@@ -239,15 +239,41 @@ PYBIND11_MODULE(_native, module) {
     module.def("project", &project, py::arg("kernels"), py::arg("x").noconvert(),
                py::arg("weight").noconvert(), py::arg("y").noconvert());
 
-    py::class_<stride::KeyValueCache>(module, "KeyValueCache")
+    py::class_<stride::SequenceCache>(module, "SequenceCache")
+        .def("truncate", &stride::SequenceCache::truncate, py::arg("tokens"),
+             py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("committed_tokens", &stride::SequenceCache::committed_tokens)
+        .def_property_readonly("capacity_tokens", &stride::SequenceCache::capacity_tokens);
+
+    py::class_<stride::KeyValueCache, stride::SequenceCache>(module, "KeyValueCache")
         .def(py::init([](const py::object& spec, std::size_t capacity_tokens) {
                  return std::make_unique<stride::KeyValueCache>(bind_shape(spec), capacity_tokens);
              }),
              py::arg("spec"), py::arg("capacity_tokens"))
-        .def("truncate", &stride::KeyValueCache::truncate, py::arg("tokens"))
-        .def_property_readonly("committed_tokens", &stride::KeyValueCache::committed_tokens)
-        .def_property_readonly("capacity_tokens", &stride::KeyValueCache::capacity_tokens)
         .def_property_readonly("storage_bytes", &stride::KeyValueCache::storage_bytes);
+
+    py::class_<stride::PoolUsage>(module, "PoolUsage")
+        .def_readonly("capacity_pages", &stride::PoolUsage::capacity_pages)
+        .def_readonly("free_pages", &stride::PoolUsage::free_pages)
+        .def_readonly("promised_pages", &stride::PoolUsage::promised_pages)
+        .def_readonly("held_pages", &stride::PoolUsage::held_pages)
+        .def_readonly("draining_pages", &stride::PoolUsage::draining_pages)
+        .def_readonly("unscrubbed_pages", &stride::PoolUsage::unscrubbed_pages)
+        .def_readonly("most_used_pages", &stride::PoolUsage::most_used_pages);
+
+    py::class_<stride::PagedCache, stride::SequenceCache>(module, "PagedCache");
+
+    py::class_<stride::PagedStorage, std::shared_ptr<stride::PagedStorage>>(module,
+                                                                           "PagedStorage")
+        .def(py::init([](const py::object& spec, std::size_t capacity_pages,
+                         std::size_t tokens_per_page) {
+                 return stride::PagedStorage::create(bind_shape(spec), capacity_pages,
+                                                     tokens_per_page);
+             }),
+             py::arg("spec"), py::arg("capacity_pages"), py::arg("tokens_per_page"))
+        .def("open", &stride::PagedStorage::open, py::arg("most_tokens"))
+        .def("usage", &stride::PagedStorage::usage)
+        .def_property_readonly("storage_bytes", &stride::PagedStorage::storage_bytes);
 
     py::class_<stride::ArenaUsage>(module, "ArenaUsage")
         .def_readonly("capacity_bytes", &stride::ArenaUsage::capacity_bytes)
@@ -262,9 +288,9 @@ PYBIND11_MODULE(_native, module) {
                                                         parse_kernels(kernels));
              }),
              py::arg("spec"), py::arg("weights"), py::arg("kernels"))
-        .def("forward", &forward<stride::Model, stride::KeyValueCache>, py::arg("ids").noconvert(), py::arg("cache"),
+        .def("forward", &forward<stride::Model, stride::SequenceCache>, py::arg("ids").noconvert(), py::arg("cache"),
              py::arg("record") = py::none())
-        .def("score", &score<stride::Model, stride::KeyValueCache>, py::arg("ids").noconvert(),
+        .def("score", &score<stride::Model, stride::SequenceCache>, py::arg("ids").noconvert(),
              py::arg("cache"), py::arg("record"), py::arg("logit_rows"))
         .def("arena_usage", &stride::Model::arena_usage);
 
