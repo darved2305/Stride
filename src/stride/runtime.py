@@ -1,5 +1,6 @@
 import importlib
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -27,6 +28,19 @@ class Cache(Protocol):
     def truncate(self, tokens: int) -> None: ...
 
 
+@dataclass(frozen=True)
+class BatchItem:
+    ids: Sequence[int]
+    cache: Cache
+    logit_rows: int
+
+
+class PagedStorage(Protocol):
+    def open(self, most_tokens: int) -> Cache | None: ...
+
+    def usage(self): ...
+
+
 class Backend(Protocol):
     identical_rows: int
 
@@ -35,6 +49,28 @@ class Backend(Protocol):
     def forward(self, ids: Sequence[int], cache: Cache) -> np.ndarray: ...
 
     def score(self, ids: Sequence[int], cache: Cache, logit_rows: int) -> np.ndarray: ...
+
+    def score_batch(self, batch: Sequence[BatchItem]) -> list[np.ndarray]: ...
+
+
+def score_in_turn(backend: Backend, batch: Sequence[BatchItem]) -> list[np.ndarray]:
+    if not batch:
+        raise ValueError("a batch needs at least one sequence")
+    if len({id(item.cache) for item in batch}) != len(batch):
+        raise ValueError("a cache appears twice in the batch")
+    if any(not 0 <= item.logit_rows <= len(item.ids) for item in batch):
+        raise ValueError("cannot score more rows than tokens")
+    starts = [item.cache.committed_tokens for item in batch]
+    results = []
+    try:
+        for item in batch:
+            logits = backend.score(item.ids, item.cache, max(item.logit_rows, 1))
+            results.append(logits[len(logits) - item.logit_rows :])
+    except BaseException:
+        for item, start in zip(batch, starts, strict=True):
+            item.cache.truncate(start)
+        raise
+    return results
 
 
 class NumpyBackend:
@@ -52,6 +88,9 @@ class NumpyBackend:
 
     def score(self, ids: Sequence[int], cache: KeyValueCache, logit_rows: int) -> np.ndarray:
         return reference_model.score(self._spec, self._weights, ids, logit_rows, cache)
+
+    def score_batch(self, batch: Sequence[BatchItem]) -> list[np.ndarray]:
+        return score_in_turn(self, batch)
 
 
 def import_native():
@@ -79,6 +118,12 @@ class CpuBackend:
     def score(self, ids: Sequence[int], cache, logit_rows: int) -> np.ndarray:
         return self.model.score(np.asarray(ids, dtype=np.int64), cache, None, logit_rows)
 
+    def score_batch(self, batch: Sequence[BatchItem]) -> list[np.ndarray]:
+        return score_in_turn(self, batch)
+
+    def create_storage(self, capacity_pages: int, tokens_per_page: int) -> PagedStorage:
+        return self._native.PagedStorage(self._spec, capacity_pages, tokens_per_page)
+
 
 class MetalBackend:
     def __init__(
@@ -101,6 +146,16 @@ class MetalBackend:
 
     def score(self, ids: Sequence[int], cache, logit_rows: int) -> np.ndarray:
         return self.model.score(np.asarray(ids, dtype=np.int64), cache, None, logit_rows)
+
+    def score_batch(self, batch: Sequence[BatchItem]) -> list[np.ndarray]:
+        return self.model.score_batch(
+            [np.asarray(item.ids, dtype=np.int64) for item in batch],
+            [item.cache for item in batch],
+            [item.logit_rows for item in batch],
+        )
+
+    def create_storage(self, capacity_pages: int, tokens_per_page: int) -> PagedStorage:
+        return self.model.create_paged_storage(capacity_pages, tokens_per_page)
 
 
 def open_backend(

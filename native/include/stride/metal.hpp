@@ -52,6 +52,8 @@ class PagedStorage;
 
 class KeyValueCache {
 public:
+    struct Storage;
+
     ~KeyValueCache();
 
     std::size_t committed_tokens() const { return committed_tokens_; }
@@ -62,7 +64,6 @@ public:
 private:
     friend class Model;
     friend class PagedStorage;
-    struct Storage;
 
     KeyValueCache(const Model* owner, std::size_t capacity_tokens,
                   std::shared_ptr<Storage> storage,
@@ -95,6 +96,12 @@ private:
     std::shared_ptr<SharedPages> pages_;
 };
 
+struct BatchEntry {
+    std::span<const std::int64_t> ids;
+    KeyValueCache* cache;
+    std::size_t logit_rows;
+};
+
 class Model {
 public:
     Model(const ModelShape& shape, const ModelWeights& weights, Precision precision,
@@ -106,6 +113,8 @@ public:
                                                        std::size_t tokens_per_page);
     std::vector<float> forward(std::span<const std::int64_t> ids, KeyValueCache& cache,
                                const Recorder& record, std::size_t logit_rows = 1);
+    std::vector<std::vector<float>> forward_batch(std::span<const BatchEntry> batch,
+                                                  const Recorder& record);
     DeviceInfo device_info() const;
     StepTiming last_step() const;
     bool profiling() const;
@@ -117,6 +126,8 @@ private:
     struct State;
 
     std::shared_ptr<KeyValueCache::Storage> allocate_storage(std::size_t rows) const;
+    static std::vector<std::unique_lock<std::mutex>> lock_caches(
+        std::span<const BatchEntry> batch);
 
     std::unique_ptr<State> state_;
 };

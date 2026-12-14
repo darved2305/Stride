@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -949,6 +950,25 @@ std::unique_ptr<KeyValueCache> PagedStorage::open(std::size_t most_tokens) {
         new KeyValueCache(owner_, most_tokens, storage_, std::move(sequence)));
 }
 
+std::vector<std::unique_lock<std::mutex>> Model::lock_caches(std::span<const BatchEntry> batch) {
+    if (batch.empty()) {
+        throw std::invalid_argument("a batch needs at least one sequence");
+    }
+    std::vector<KeyValueCache*> caches;
+    for (const BatchEntry& entry : batch) {
+        caches.push_back(entry.cache);
+    }
+    std::ranges::sort(caches, std::less<>{});
+    if (std::ranges::adjacent_find(caches) != caches.end()) {
+        throw std::invalid_argument("a cache appears twice in the batch");
+    }
+    std::vector<std::unique_lock<std::mutex>> locks;
+    for (KeyValueCache* cache : caches) {
+        locks.emplace_back(cache->in_use_);
+    }
+    return locks;
+}
+
 StepTiming Model::last_step() const {
     const std::scoped_lock lock(state_->in_use);
     return state_->last_step;
@@ -1133,6 +1153,8 @@ public:
             pages_ = sequence_->begin_step(rows);
         }
     }
+    StepPages(StepPages&& other) noexcept
+        : sequence_(std::exchange(other.sequence_, nullptr)), pages_(other.pages_) {}
     StepPages(const StepPages&) = delete;
     StepPages& operator=(const StepPages&) = delete;
     ~StepPages() { finish(false); }
@@ -1214,14 +1236,12 @@ void encode_prompt_attention(const State& state, Submission& submission, const T
 
 template <typename State>
 void encode_batched_attention(State& state, Submission& submission, const Tensor& q,
-                              const Tensor& keys, const Tensor& values, const Tensor& attended,
-                              const AttentionShape& shape) {
+                              const CacheView& cache, const Tensor& attended,
+                              const AttentionShape& shape, std::size_t tile_heads) {
     const std::size_t rows = q.rows;
     const std::size_t width = shape.head_width;
     const std::size_t visible_tokens = shape.cached_tokens + rows;
     const std::size_t heads_per_group = shape.query_heads / shape.kv_heads;
-    const std::size_t tile_heads =
-        heads_per_tile(state.shape, state.tuning, rows, visible_tokens);
     const Tensor query_heads = state.slot(kQueryHeads, shape.query_heads * rows, width);
     const Tensor attended_heads = state.slot(kAttendedHeads, shape.query_heads * rows, width);
     const Tensor totals = state.slot(kTotals, shape.query_heads * rows, 1);
@@ -1244,7 +1264,7 @@ void encode_batched_attention(State& state, Submission& submission, const Tensor
             state, submission,
             matrix(matrix_at(query_heads, tile_offset, sizeof(float), tile_rows, width),
                    sizeof(float)),
-            matrix(matrix_at(keys, cache_offset, sizeof(float), visible_tokens, width),
+            matrix(matrix_at(cache.keys, cache_offset, sizeof(float), visible_tokens, width),
                    sizeof(float)),
             true, matrix(scores, sizeof(float)));
 
@@ -1258,7 +1278,7 @@ void encode_batched_attention(State& state, Submission& submission, const Tensor
 
         encode_multiplication(
             state, submission, matrix(weights, stored_bytes),
-            matrix(matrix_at(values, cache_offset, stored_bytes, visible_tokens, width),
+            matrix(matrix_at(cache.values, cache_offset, stored_bytes, visible_tokens, width),
                    stored_bytes),
             false,
             matrix(matrix_at(attended_heads, tile_offset, sizeof(float), tile_rows, width),
@@ -1270,6 +1290,43 @@ void encode_batched_attention(State& state, Submission& submission, const Tensor
     bind(join, {attended_heads, totals, attended});
     bind_value(join, shape, 3);
     dispatch_elements(join, state.join_heads, attended.columns, rows);
+}
+
+struct Sequence {
+    std::span<const std::int64_t> ids;
+    const KeyValueCache::Storage& storage;
+    bool paged;
+    std::size_t cached_tokens;
+    std::size_t first_row;
+    std::size_t scored_rows;
+    std::span<const PageHandle> pages = {};
+    Tensor page_table = {};
+};
+
+struct Segment {
+    const Sequence* sequence;
+    std::size_t first_row;
+    std::size_t rows;
+    std::size_t cached_tokens;
+    std::size_t scored_rows;
+};
+
+std::vector<Segment> segments_in(const std::vector<Sequence>& sequences, std::size_t start,
+                                 std::size_t rows) {
+    std::vector<Segment> segments;
+    for (const Sequence& sequence : sequences) {
+        const std::size_t sequence_end = sequence.first_row + sequence.ids.size();
+        const std::size_t first = std::max(sequence.first_row, start);
+        const std::size_t end = std::min(sequence_end, start + rows);
+        if (first < end) {
+            const std::size_t first_scored =
+                std::clamp(sequence_end - sequence.scored_rows, first, end);
+            segments.push_back({&sequence, first - start, end - first,
+                                sequence.cached_tokens + first - sequence.first_row,
+                                end - first_scored});
+        }
+    }
+    return segments;
 }
 
 template <typename State>
@@ -1285,39 +1342,65 @@ void encode_residual(const State& state, Submission& submission, const Tensor& h
 
 std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCache& cache,
                                   const Recorder& record, std::size_t logit_rows) {
+    if (logit_rows == 0) {
+        throw std::invalid_argument("at least one row must be scored");
+    }
+    const BatchEntry entry{ids, &cache, logit_rows};
+    return std::move(forward_batch({&entry, 1}, record)[0]);
+}
+
+std::vector<std::vector<float>> Model::forward_batch(std::span<const BatchEntry> batch,
+                                                     const Recorder& record) {
     const auto started = std::chrono::steady_clock::now();
     State& state = *state_;
-    const std::scoped_lock lock(state.in_use, cache.in_use_);
+    const std::scoped_lock lock(state.in_use);
+    const std::vector<std::unique_lock<std::mutex>> caches_in_use = lock_caches(batch);
     const ModelShape& shape = state.shape;
-    if (ids.empty()) {
-        throw std::invalid_argument("token IDs must not be empty");
+    std::vector<Sequence> sequences;
+    std::size_t total_rows = 0;
+    std::size_t total_scored = 0;
+    std::size_t total_pages = 0;
+    std::size_t visible_tokens = 0;
+    for (const auto& [ids, cache, logit_rows] : batch) {
+        if (ids.empty()) {
+            throw std::invalid_argument("token IDs must not be empty");
+        }
+        if (logit_rows > ids.size()) {
+            throw std::invalid_argument("cannot score more rows than tokens");
+        }
+        if (cache->owner_ != this) {
+            throw std::invalid_argument("cache belongs to a different model");
+        }
+        if (ids.size() > cache->capacity_tokens_ - cache->committed_tokens_) {
+            throw std::invalid_argument(std::to_string(ids.size()) + " rows do not fit after " +
+                                        std::to_string(cache->committed_tokens_) + " of " +
+                                        std::to_string(cache->capacity_tokens_) +
+                                        " cached tokens");
+        }
+        for (const std::int64_t id : ids) {
+            if (id < 0 || static_cast<std::size_t>(id) >= shape.vocabulary_rows) {
+                throw std::invalid_argument("token ID is outside the vocabulary");
+            }
+        }
+        sequences.push_back({ids, *cache->storage_, cache->sequence_ != nullptr,
+                             cache->committed_tokens_, total_rows, logit_rows});
+        total_rows = checked_sum(total_rows, ids.size());
+        total_scored += logit_rows;
+        visible_tokens = std::max(visible_tokens, cache->committed_tokens_ + ids.size());
     }
-    if (logit_rows == 0 || logit_rows > ids.size()) {
-        throw std::invalid_argument("cannot score more rows than tokens");
-    }
-    if (cache.owner_ != this) {
-        throw std::invalid_argument("cache belongs to a different model");
-    }
-    if (ids.size() > cache.capacity_tokens_ - cache.committed_tokens_) {
-        throw std::invalid_argument(std::to_string(ids.size()) + " rows do not fit after " +
-                                    std::to_string(cache.committed_tokens_) + " of " +
-                                    std::to_string(cache.capacity_tokens_) + " cached tokens");
-    }
-    if (record &&
-        ids.size() > submission_rows(state.tuning, state.fused_prompt_attention, cache.committed_tokens_ + ids.size())) {
+    const std::size_t rows_per_submission =
+        submission_rows(state.tuning, state.fused_prompt_attention, visible_tokens);
+    if (record && total_rows > rows_per_submission) {
         throw std::invalid_argument("too many rows to record activations");
     }
-    for (const std::int64_t id : ids) {
-        if (id < 0 || static_cast<std::size_t>(id) >= shape.vocabulary_rows) {
-            throw std::invalid_argument("token ID is outside the vocabulary");
-        }
-    }
 
-    StepPages step(cache.sequence_.get(), ids.size());
-    const KeyValueCache::Storage& storage = *cache.storage_;
-    const CacheKernels& kernels = cache.sequence_ == nullptr
-                                      ? state.contiguous_kernels
-                                      : state.paged_kernels.at(storage.tokens_per_page);
+    std::vector<StepPages> steps;
+    steps.reserve(batch.size());
+    for (std::size_t index = 0; index < batch.size(); ++index) {
+        steps.emplace_back(batch[index].cache->sequence_.get(), batch[index].ids.size());
+        sequences[index].pages = steps.back().pages();
+        total_pages += steps.back().pages().size();
+    }
     @autoreleasepool {
         const std::size_t channels = shape.channels;
         const std::size_t width = shape.head_width();
@@ -1348,46 +1431,52 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
             }
         };
 
-        const std::size_t rows_per_submission =
-            submission_rows(state.tuning, state.fused_prompt_attention, cache.committed_tokens_ + ids.size());
-        const std::size_t largest_chunk = std::min(rows_per_submission, ids.size());
-        state.prepare(largest_chunk, cache.committed_tokens_ + ids.size());
-        state.prepare_inputs(ids.size(), step.pages().size());
-        state.grow(state.outputs, checked_product(checked_product(logit_rows, shape.vocabulary_rows),
-                                                  sizeof(float)));
-        const std::size_t first_scored = ids.size() - logit_rows;
+        state.prepare(std::min(rows_per_submission, total_rows), visible_tokens);
+        state.prepare_inputs(total_rows, total_pages);
+        state.grow(state.outputs,
+                   checked_product(checked_product(std::max<std::size_t>(total_scored, 1),
+                                                   shape.vocabulary_rows),
+                                   sizeof(float)));
         auto* input_words = static_cast<std::uint32_t*>(state.inputs.contents);
         std::uint32_t& first_nonfinite = input_words[0];
         first_nonfinite = kEveryLayerFinite;
-        std::transform(ids.begin(), ids.end(), input_words + 1,
-                       [](std::int64_t id) { return static_cast<std::uint32_t>(id); });
         const std::size_t half_width = width / 2;
-        const std::size_t cosine_start = 1 + ids.size();
-        const std::size_t sine_start = cosine_start + ids.size() * half_width;
-        const auto phase_matrix = [&](std::size_t first_word) {
-            return Matrix({static_cast<float*>(state.inputs.contents) + first_word,
-                           ids.size() * half_width},
-                          {ids.size(), half_width});
-        };
-        cpu::rotary_phases(cache.committed_tokens_, shape.rope_base, phase_matrix(cosine_start),
-                           phase_matrix(sine_start));
+        const std::size_t cosine_start = 1 + total_rows;
+        const std::size_t sine_start = cosine_start + total_rows * half_width;
         const auto input = [&](std::size_t first_word, std::size_t rows, std::size_t columns) {
             return Tensor{state.inputs, first_word * sizeof(float), rows, columns};
         };
+        std::size_t page_start = sine_start + total_rows * half_width;
+        for (Sequence& sequence : sequences) {
+            const std::size_t rows = sequence.ids.size();
+            const auto phases = [&](std::size_t first_word) {
+                return Matrix({static_cast<float*>(state.inputs.contents) + first_word +
+                                   sequence.first_row * half_width,
+                               rows * half_width},
+                              {rows, half_width});
+            };
+            std::ranges::transform(sequence.ids, input_words + 1 + sequence.first_row,
+                                   [](std::int64_t id) { return static_cast<std::uint32_t>(id); });
+            cpu::rotary_phases(sequence.cached_tokens, shape.rope_base, phases(cosine_start),
+                               phases(sine_start));
+            std::ranges::transform(sequence.pages, input_words + page_start,
+                                   [](const PageHandle& page) { return page.id; });
+            sequence.page_table = input(page_start, sequence.pages.size(), 1);
+            page_start += sequence.pages.size();
+        }
         const Tensor nonfinite_layer = input(0, 1, 1);
-        const std::size_t page_start = sine_start + ids.size() * half_width;
-        std::ranges::transform(step.pages(), input_words + page_start,
-                               [](const PageHandle& page) { return page.id; });
-        const Tensor page_table = input(page_start, step.pages().size(), 1);
+        std::size_t scored_rows = 0;
 
-        for (std::size_t start = 0; start < ids.size(); start += rows_per_submission) {
-            const std::size_t rows = std::min(rows_per_submission, ids.size() - start);
-            const std::size_t cached_tokens = cache.committed_tokens_ + start;
-            const bool last_chunk = start + rows == ids.size();
-            const AttentionShape attention{narrow(shape.query_heads), narrow(shape.kv_heads),
-                                           narrow(width), narrow(cached_tokens),
-                                           narrow(storage.rows)};
-            state.prepare(rows, cached_tokens + rows);
+        for (std::size_t start = 0; start < total_rows; start += rows_per_submission) {
+            const std::size_t rows = std::min(rows_per_submission, total_rows - start);
+            const std::vector<Segment> segments = segments_in(sequences, start, rows);
+            std::size_t chunk_visible = 0;
+            for (const Segment& segment : segments) {
+                chunk_visible = std::max(chunk_visible, segment.cached_tokens + segment.rows);
+            }
+            state.prepare(rows, chunk_visible);
+            const std::size_t tile_heads =
+                heads_per_tile(shape, state.tuning, rows, chunk_visible);
             const Tensor hidden = state.slot(kHidden, rows, channels);
             const Tensor id_slot = input(1 + start, rows, 1);
             const Tensor cosines = input(cosine_start + start * half_width, rows, half_width);
@@ -1410,13 +1499,6 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
 
             for (std::size_t layer = 0; layer < shape.layers; ++layer) {
                 const LayerBuffers& weights = state.layers[layer];
-                const Tensor keys{storage.buffer, layer * storage.layer_key_bytes, 1, 1};
-                const Tensor values{storage.buffer,
-                                    shape.layers * storage.layer_key_bytes +
-                                        layer * storage.layer_value_bytes,
-                                    1, 1};
-                const CacheView cached{keys, values, page_table, kernels};
-
                 const Tensor normalized = state.slot(kNormalized, rows, channels);
                 encode_norm(state, submission, hidden, weights.input_norm, normalized);
                 const Tensor q = state.slot(kQ, rows, channels);
@@ -1434,18 +1516,48 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
                 observe("q_rotated", q);
                 observe("k_rotated", k);
                 observe("v", v);
-                encode_append(state, submission, k, v, cached, attention);
-
                 const Tensor attended = state.slot(kAttended, rows, channels);
-                if (rows == 1 || ids.size() <= state.tuning.direct_rows ||
-                    (cache.sequence_ != nullptr && !state.fused_prompt_attention)) {
-                    encode_direct_attention(state, submission, q, cached, attended, attention);
-                } else {
-                    if (state.fused_prompt_attention) {
-                        encode_prompt_attention(state, submission, q, cached, attended, attention);
+                const auto part = [](const Tensor& tensor, const Segment& segment,
+                                     std::size_t element_bytes) {
+                    return matrix_at(tensor, segment.first_row * tensor.columns, element_bytes,
+                                     segment.rows, tensor.columns);
+                };
+                const auto cached = [&](const Segment& segment) {
+                    const Sequence& sequence = *segment.sequence;
+                    const KeyValueCache::Storage& storage = sequence.storage;
+                    return CacheView{
+                        {storage.buffer, layer * storage.layer_key_bytes, 1, 1},
+                        {storage.buffer,
+                         shape.layers * storage.layer_key_bytes + layer * storage.layer_value_bytes,
+                         1, 1},
+                        sequence.page_table,
+                        sequence.paged ? state.paged_kernels.at(storage.tokens_per_page)
+                                       : state.contiguous_kernels};
+                };
+                const auto attention_shape = [&](const Segment& segment) {
+                    return AttentionShape{narrow(shape.query_heads), narrow(shape.kv_heads),
+                                          narrow(width), narrow(segment.cached_tokens),
+                                          narrow(segment.sequence->storage.rows)};
+                };
+                for (const Segment& segment : segments) {
+                    encode_append(state, submission, part(k, segment, sizeof(float)),
+                                  part(v, segment, sizeof(float)), cached(segment),
+                                  attention_shape(segment));
+                }
+                for (const Segment& segment : segments) {
+                    const Tensor queries = part(q, segment, sizeof(float));
+                    const Tensor output = part(attended, segment, state.stored_element_bytes);
+                    if (segment.rows == 1 ||
+                        segment.sequence->ids.size() <= state.tuning.direct_rows ||
+                        (segment.sequence->paged && !state.fused_prompt_attention)) {
+                        encode_direct_attention(state, submission, queries, cached(segment),
+                                                output, attention_shape(segment));
+                    } else if (state.fused_prompt_attention) {
+                        encode_prompt_attention(state, submission, queries, cached(segment),
+                                                output, attention_shape(segment));
                     } else {
-                        encode_batched_attention(state, submission, q, keys, values, attended,
-                                             attention);
+                        encode_batched_attention(state, submission, queries, cached(segment),
+                                                 output, attention_shape(segment), tile_heads);
                     }
                 }
                 mark("attention");
@@ -1478,32 +1590,49 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
                 observe("layer_output", hidden);
             }
 
-            if (start + rows > first_scored) {
-                const std::size_t first = std::max(first_scored, start);
-                const std::size_t scored = start + rows - first;
-                const Tensor normalized = state.slot(kNormalized, scored, channels);
-                encode_norm(state, submission,
-                            matrix_at(hidden, (first - start) * channels, sizeof(float), scored,
-                                      channels),
-                            state.final_norm, normalized);
+            std::size_t chunk_scored = 0;
+            for (const Segment& segment : segments) {
+                const std::size_t unscored = segment.rows - segment.scored_rows;
+                if (segment.scored_rows != 0) {
+                    encode_norm(state, submission,
+                                matrix_at(hidden, (segment.first_row + unscored) * channels,
+                                          sizeof(float), segment.scored_rows, channels),
+                                state.final_norm,
+                                matrix_at(state.slot(kNormalized, rows, channels),
+                                          chunk_scored * channels, state.stored_element_bytes,
+                                          segment.scored_rows, channels));
+                    chunk_scored += segment.scored_rows;
+                }
+            }
+            if (chunk_scored != 0) {
                 const Tensor logits{state.outputs,
-                                    (first - first_scored) * shape.vocabulary_rows * sizeof(float),
-                                    scored, shape.vocabulary_rows};
-                encode_projection(state, submission, normalized, state.embedding, logits);
+                                    scored_rows * shape.vocabulary_rows * sizeof(float),
+                                    chunk_scored, shape.vocabulary_rows};
+                encode_projection(state, submission, state.slot(kNormalized, chunk_scored, channels),
+                                  state.embedding, logits);
+                scored_rows += chunk_scored;
                 mark("head");
             }
             submission.commit();
-            if (last_chunk) {
+            if (start + rows == total_rows) {
                 const auto encoded = std::chrono::steady_clock::now();
                 submission.wait();
                 if (first_nonfinite != kEveryLayerFinite) {
                     throw NonfiniteActivation("layer " + std::to_string(first_nonfinite) +
                                               " produced a nonfinite activation");
                 }
-                std::vector<float> result =
-                    read({state.outputs, 0, logit_rows, shape.vocabulary_rows});
-                step.finish(true);
-                cache.committed_tokens_ += ids.size();
+                std::vector<std::vector<float>> results;
+                std::size_t first_scored = 0;
+                for (const BatchEntry& entry : batch) {
+                    results.push_back(read(
+                        {state.outputs, first_scored * shape.vocabulary_rows * sizeof(float),
+                         entry.logit_rows, shape.vocabulary_rows}));
+                    first_scored += entry.logit_rows;
+                }
+                for (std::size_t index = 0; index < batch.size(); ++index) {
+                    steps[index].finish(true);
+                    batch[index].cache->committed_tokens_ += batch[index].ids.size();
+                }
                 const auto seconds = [](auto duration) {
                     return std::chrono::duration<double>(duration).count();
                 };
@@ -1511,7 +1640,7 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
                                    submission.gpu_span_seconds(),
                                    seconds(std::chrono::steady_clock::now() - started),
                                    submission.submissions(), std::move(stages)};
-                return result;
+                return results;
             }
         }
     }

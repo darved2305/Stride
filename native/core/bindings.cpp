@@ -153,6 +153,41 @@ stride::metal::Precision parse_precision(const std::string& name) {
     throw std::invalid_argument("unknown precision: " + name);
 }
 
+py::list score_batch(stride::metal::Model& model, const std::vector<IdArray>& ids,
+                     const std::vector<stride::metal::KeyValueCache*>& caches,
+                     const std::vector<std::size_t>& logit_rows) {
+    if (ids.size() != caches.size() || ids.size() != logit_rows.size()) {
+        throw std::invalid_argument("a batch needs one cache and one row count per prompt");
+    }
+    std::vector<std::vector<std::int64_t>> owned_ids;
+    for (const IdArray& sequence : ids) {
+        if (sequence.ndim() != 1) {
+            throw std::invalid_argument("token IDs must be one-dimensional");
+        }
+        owned_ids.emplace_back(sequence.data(), sequence.data() + sequence.size());
+    }
+    std::vector<stride::metal::BatchEntry> batch;
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        if (caches[index] == nullptr) {
+            throw std::invalid_argument("a batch needs one cache and one row count per prompt");
+        }
+        batch.push_back({owned_ids[index], caches[index], logit_rows[index]});
+    }
+    std::vector<std::vector<float>> results;
+    {
+        const py::gil_scoped_release release;
+        results = model.forward_batch(batch, {});
+    }
+    py::list arrays;
+    for (std::size_t index = 0; index < results.size(); ++index) {
+        const auto rows = static_cast<py::ssize_t>(logit_rows[index]);
+        const auto columns =
+            rows == 0 ? py::ssize_t{0} : static_cast<py::ssize_t>(results[index].size()) / rows;
+        arrays.append(FloatArray({rows, columns}, results[index].data()));
+    }
+    return arrays;
+}
+
 void bind_metal(py::module_& module) {
     using stride::metal::DeviceInfo;
     using stride::metal::KeyValueCache;
@@ -230,6 +265,8 @@ void bind_metal(py::module_& module) {
              py::arg("cache"), py::arg("record") = py::none())
         .def("score", &score<Model, KeyValueCache>, py::arg("ids").noconvert(), py::arg("cache"),
              py::arg("record"), py::arg("logit_rows"))
+        .def("score_batch", &score_batch, py::arg("ids"), py::arg("caches"),
+             py::arg("logit_rows"))
         .def("device_info", &Model::device_info)
         .def_property_readonly("last_step", &Model::last_step)
         .def_property("profiling", &Model::profiling, &Model::set_profiling)
