@@ -13,7 +13,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+server = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+]
 dev = [
+    "stride[server]",
+    "httpx>=0.28",
     "hypothesis>=6.120",
     "pytest>=8.3",
     "safetensors>=0.5",
@@ -21,6 +27,7 @@ dev = [
 
 [project.scripts]
 stride = "stride.cli:main"
+stride-serve = "stride.server:main"
 
 [tool.scikit-build]
 minimum-version = "1.2"

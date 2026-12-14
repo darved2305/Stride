@@ -1,0 +1,274 @@
+import asyncio
+import json
+import threading
+import time
+
+import httpx
+import pytest
+import uvicorn
+
+from stride.engine import Engine
+from stride.runtime import open_backend
+from stride.server import Service, create_app
+from stride.settings import RuntimeSettings, ServingSettings
+from stride.text import TextError
+
+MODEL = "toy"
+
+
+class ToyCodec:
+    mapped_tokens = 64
+
+    def encode(self, text):
+        return [ord(character) % 60 for character in text]
+
+    def token_bytes(self, token):
+        return "é".encode()[token % 2 : token % 2 + 1] if token > 58 else bytes([48 + token])
+
+    def render_chat(self, messages):
+        if messages[-1]["role"] != "user":
+            raise TextError("the last message must come from the user")
+        return "".join(message["content"] for message in messages)
+
+
+class SlowBackend:
+    def __init__(self, backend):
+        self._backend = backend
+        self.delay = 0.0
+        self.identical_rows = backend.identical_rows
+
+    def create_storage(self, *arguments):
+        return self._backend.create_storage(*arguments)
+
+    def score_batch(self, batch):
+        time.sleep(self.delay)
+        return self._backend.score_batch(batch)
+
+
+@pytest.fixture
+def slow_backend(toy_spec, toy_weights):
+    return SlowBackend(open_backend("cpu-scalar", toy_spec, toy_weights))
+
+
+@pytest.fixture
+def engine(toy_spec, slow_backend):
+    serving = ServingSettings(
+        most_active=2,
+        most_waiting=2,
+        capacity_pages=16,
+        tokens_per_page=8,
+        most_new_tokens=50,
+        default_new_tokens=8,
+    )
+    return Engine(toy_spec, slow_backend, RuntimeSettings(serving=serving), 64)
+
+
+@pytest.fixture
+def client(engine):
+    settings = RuntimeSettings(max_prompt_bytes=4096, serving=engine._settings.serving)
+    app = create_app(Service(engine, ToyCodec(), MODEL, settings))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    while not server.started:
+        assert thread.is_alive()
+        time.sleep(0.005)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=20) as connection:
+        yield connection
+    server.should_exit = True
+    thread.join(20)
+    assert not thread.is_alive()
+
+
+def chat(text="hello", **changes):
+    return {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": text}],
+        "max_tokens": 8,
+    } | changes
+
+
+def long_chat(client, tokens, **changes):
+    for letter in "abcdefghijklmnop":
+        body = chat(letter, max_tokens=tokens)
+        reply = client.post("/v1/chat/completions", json=body).json()
+        if reply["usage"]["completion_tokens"] == tokens:
+            return body | changes
+    raise AssertionError("every prompt stops early")
+
+
+def events(response):
+    lines = response.read().decode().split("\n\n")
+    assert lines.pop() == ""
+    assert all(line.startswith("data: ") for line in lines)
+    return [line.removeprefix("data: ") for line in lines]
+
+
+def wait_until(condition):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+
+def test_chat_reply_has_the_expected_shape(client):
+    response = client.post("/v1/chat/completions", json=chat())
+    body = response.json()
+    assert response.status_code == 200
+    assert body["object"] == "chat.completion"
+    assert body["id"].startswith("chatcmpl-")
+    assert body["choices"][0]["message"]["role"] == "assistant"
+    assert body["choices"][0]["message"]["content"]
+    assert body["choices"][0]["finish_reason"] in ("stop", "length")
+    tokens = body["usage"]
+    assert tokens["prompt_tokens"] == 5
+    assert tokens["total_tokens"] == 5 + tokens["completion_tokens"]
+
+
+def test_stream_carries_the_same_text_as_a_whole_reply(client):
+    for path, body in (
+        ("/v1/chat/completions", chat(max_tokens=30)),
+        ("/v1/completions", {"model": MODEL, "prompt": "hello", "max_tokens": 30}),
+    ):
+        whole = client.post(path, json=body).json()
+        streamed = body | {"stream": True, "stream_options": {"include_usage": True}}
+        with client.stream("POST", path, json=streamed) as response:
+            assert response.headers["content-type"].startswith("text/event-stream")
+            *parts, last = events(response)
+        assert last == "[DONE]"
+        parts = [json.loads(part) for part in parts]
+        assert len({part["id"] for part in parts}) == 1
+        counts = parts.pop()
+        assert counts["choices"] == []
+        assert counts["usage"] == whole["usage"]
+        choices = [part["choices"][0] for part in parts]
+        if "messages" in body:
+            assert choices[0]["delta"] == {"role": "assistant", "content": ""}
+            text = "".join(choice["delta"].get("content", "") for choice in choices)
+            assert text == whole["choices"][0]["message"]["content"]
+        else:
+            assert "".join(choice["text"] for choice in choices) == whole["choices"][0]["text"]
+        reasons = [choice["finish_reason"] for choice in choices]
+        assert reasons[-1] == whole["choices"][0]["finish_reason"]
+        assert not any(reasons[:-1])
+
+
+def test_concurrent_requests_get_their_own_answers(client):
+    texts = ["a", "quite different", "third one"]
+    alone = [client.post("/v1/chat/completions", json=chat(text)).json() for text in texts]
+    results = {}
+
+    def ask(text):
+        results[text] = client.post("/v1/chat/completions", json=chat(text)).json()
+
+    threads = [threading.Thread(target=ask, args=(text,)) for text in texts]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    for text, expected in zip(texts, alone, strict=True):
+        assert results[text]["choices"] == expected["choices"]
+
+
+@pytest.mark.parametrize(
+    ("change", "status"),
+    [
+        ({"model": "other"}, 404),
+        ({"unknown": 1}, 400),
+        ({"messages": []}, 400),
+        ({"messages": [{"role": "user", "content": [{"type": "text"}]}]}, 400),
+        ({"messages": [{"role": "assistant", "content": "x"}]}, 400),
+        ({"temperature": 3}, 400),
+        ({"temperature": "1"}, 400),
+        ({"top_p": 0}, 400),
+        ({"max_tokens": 0}, 400),
+        ({"max_tokens": True}, 400),
+        ({"max_tokens": 51}, 422),
+        ({"stop": ["a"] * 5}, 400),
+        ({"stop": ""}, 400),
+        ({"seed": -1}, 400),
+        ({"stream_options": {"include_usage": True}}, 400),
+        ({"stride": {"top_p": 1}}, 400),
+        ({"messages": [{"role": "user", "content": "x" * 60}]}, 422),
+        ({"messages": [{"role": "user", "content": "x" * 5000}]}, 413),
+    ],
+)
+def test_invalid_requests_get_a_json_error(client, engine, change, status):
+    response = client.post("/v1/chat/completions", json=chat() | change)
+    assert response.status_code == status
+    assert set(response.json()["error"]) == {"type", "code", "message"}
+    assert engine.counts() == (0, 0)
+
+
+def test_malformed_json_and_unknown_paths(client):
+    response = client.post(
+        "/v1/chat/completions", content=b"{", headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 400
+    assert client.get("/v1/nothing").status_code == 404
+    assert "error" in client.get("/v1/nothing").json()
+
+
+def test_full_queue_returns_429_and_recovers(client, engine, slow_backend):
+    body = long_chat(client, 40)
+    slow_backend.delay = 0.05
+    finished = []
+
+    def ask():
+        finished.append(client.post("/v1/chat/completions", json=body).status_code)
+
+    threads = [threading.Thread(target=ask) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    wait_until(lambda: engine.counts() == (2, 2))
+    response = client.post("/v1/chat/completions", json=chat())
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "1"
+    slow_backend.delay = 0
+    for thread in threads:
+        thread.join(20)
+    assert finished == [200] * 4
+    assert client.post("/v1/chat/completions", json=chat()).status_code == 200
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_leaving_client_frees_its_memory(client, engine, slow_backend, stream):
+    body = long_chat(client, 50, stream=stream)
+    slow_backend.delay = 0.05
+
+    async def leave():
+        async with httpx.AsyncClient(base_url=client.base_url) as connection:
+            request = asyncio.create_task(connection.post("/v1/chat/completions", json=body))
+            while engine.counts()[0] == 0:
+                await asyncio.sleep(0.005)
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+
+    asyncio.run(leave())
+    started = time.monotonic()
+    wait_until(lambda: engine.counts() == (0, 0))
+    assert time.monotonic() - started < 1
+    assert engine.storage.usage().held_pages == 0
+
+
+def test_failed_generation_is_reported(client, slow_backend, monkeypatch):
+    def fail(batch):
+        raise RuntimeError("device lost")
+
+    monkeypatch.setattr(slow_backend, "score_batch", fail)
+    response = client.post("/v1/chat/completions", json=chat())
+    assert response.status_code == 500
+    with client.stream("POST", "/v1/chat/completions", json=chat(stream=True)) as streamed:
+        parts = events(streamed)
+    assert json.loads(parts[-1])["error"]["code"] == "failed"
+    assert "[DONE]" not in parts
+
+
+def test_model_list_and_health(client, engine):
+    assert client.get("/v1/models").json()["data"][0]["id"] == MODEL
+    assert client.get("/livez").json() == {"status": "ok"}
+    assert client.get("/readyz").json() == {"status": "ok", "active": 0, "waiting": 0}
+    engine.stop()
+    assert client.get("/readyz").status_code == 503
+    assert client.post("/v1/chat/completions", json=chat()).status_code == 503
