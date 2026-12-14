@@ -5,6 +5,8 @@ using namespace metal;
 #pragma METAL fp contract(off)
 
 constant uint kScoredRows [[function_constant(0)]];
+constant uint kMatrixSide = 8;
+constant uint kMatrixElements = kMatrixSide * kMatrixSide;
 
 struct ProjectionShape {
     uint inputs;
