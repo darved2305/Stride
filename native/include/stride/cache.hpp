@@ -1,10 +1,8 @@
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <span>
 
 #include "stride/pages.hpp"
@@ -71,7 +69,7 @@ public:
                                                 std::size_t tokens_per_page);
 
     std::unique_ptr<PagedCache> open(std::size_t most_tokens);
-    PoolUsage usage() const;
+    PoolUsage usage() const { return pages_->usage(); }
     std::size_t storage_bytes() const { return storage_.bytes(); }
 
 private:
@@ -81,30 +79,27 @@ private:
                  std::size_t tokens_per_page);
 
     Matrix page_rows(std::size_t layer, std::size_t kind, std::size_t head, std::uint32_t page);
-    void scrub_released() noexcept;
+    void scrub(std::uint32_t page);
 
     ModelShape shape_;
     std::size_t capacity_pages_;
     std::size_t tokens_per_page_;
-    PagePool pool_;
-    mutable std::mutex pool_in_use_;
     Buffer storage_;
     Buffer gathered_;
     std::mutex gathered_in_use_;
+    std::shared_ptr<SharedPages> pages_;
 };
 
 class PagedCache final : public SequenceCache {
 public:
-    ~PagedCache() override;
-
     void truncate(std::size_t tokens) override;
-    std::size_t committed_tokens() const override { return committed_tokens_; }
+    std::size_t committed_tokens() const override { return sequence_->committed_tokens(); }
 
 private:
     friend class PagedStorage;
 
     PagedCache(std::shared_ptr<PagedStorage> storage, std::size_t most_tokens,
-               SequenceId sequence);
+               std::unique_ptr<PagedSequence> sequence);
 
     void begin_step(std::size_t rows) override;
     void append(std::size_t layer, std::size_t head, ConstMatrix k, ConstMatrix v) override;
@@ -117,10 +112,7 @@ private:
                        std::size_t tokens);
 
     std::shared_ptr<PagedStorage> storage_;
-    SequenceId sequence_;
-    StepId step_{};
-    std::size_t step_rows_ = 0;
-    std::atomic<std::size_t> committed_tokens_ = 0;
+    std::unique_ptr<PagedSequence> sequence_;
     std::span<const PageHandle> step_pages_;
     std::unique_lock<std::mutex> step_lock_;
 };

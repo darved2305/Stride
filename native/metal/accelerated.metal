@@ -91,27 +91,38 @@ inline Narrow load_queries(device const float* source, uint stride, ExactLayout 
     return tile;
 }
 
+struct CachedRows {
+    uint stride;
+    uint first_key;
+    device const uint* pages;
+
+    uint start(uint key) const thread { return stored_row(pages, first_key + key) * stride; }
+    CachedRows skip(uint keys) const thread { return {stride, first_key + keys, pages}; }
+};
+
 template <bool kPartial>
-inline Wide load_keys(device const float* source, uint stride, ExactLayout held, uint keys) {
+inline Wide load_keys(device const float* source, CachedRows rows, ExactLayout held, uint keys) {
     Wide tile;
     UNROLL for (uint slot = 0; slot < kRowSlots; ++slot) {
         UNROLL for (uint index = 0; index < kWideColumns; ++index) {
             const uint key = held.column_at(index);
             tile[slot * kWideColumns + index] =
-                !kPartial || key < keys ? source[key * stride + held.row_at(slot)] : 0;
+                !kPartial || key < keys ? source[rows.start(key) + held.row_at(slot)] : 0;
         }
     }
     return tile;
 }
 
 template <bool kPartial, typename Element>
-inline Wide load_values(device const Element* source, uint stride, ValueLayout held, uint keys) {
+inline Wide load_values(device const Element* source, CachedRows rows, ValueLayout held,
+                        uint keys) {
     Wide tile;
     UNROLL for (uint slot = 0; slot < kRowSlots; ++slot) {
         const uint key = held.row_at(slot);
         UNROLL for (uint index = 0; index < kWideColumns; ++index) {
             tile[slot * kWideColumns + index] =
-                !kPartial || key < keys ? float(source[key * stride + held.column_at(index)]) : 0;
+                !kPartial || key < keys ? float(source[rows.start(key) + held.column_at(index)])
+                                              : 0;
         }
     }
     return tile;
@@ -182,14 +193,15 @@ struct Attention {
     RowValues total;
 
     template <bool kPartial, typename Element>
-    void add_keys(device const float* keys, device const Element* values, uint stride, ExactLayout held,
-                  uint present_keys, uint first_key, uint query_position) thread {
+    void add_keys(device const float* keys, device const Element* values, CachedRows rows,
+                  ExactLayout held, uint present_keys, uint query_position) thread {
+        const uint first_key = rows.first_key;
         const ValueLayout held_values(held.lane);
         Wide scores = 0;
         UNROLL for (uint tile = 0; tile < kDepthTiles; ++tile) {
             multiply_accumulate<true, ExactLayout>(
                 scores, query[tile],
-                load_keys<kPartial>(keys + tile * kTileSide, stride, held, present_keys));
+                load_keys<kPartial>(keys + tile * kTileSide, rows, held, present_keys));
         }
         if (first_key + kKeyStep > query_position) {
             UNROLL for (uint slot = 0; slot < kRowSlots; ++slot) {
@@ -221,7 +233,7 @@ struct Attention {
             UNROLL for (uint tile = 0; tile < kValueTiles; ++tile) {
                 multiply_accumulate<false, ValueLayout>(
                     attended[tile], weights,
-                    load_values<kPartial>(values + skipped_keys * stride + tile * kKeyStep, stride,
+                    load_values<kPartial>(values + tile * kKeyStep, rows.skip(skipped_keys),
                                           held_values, part_keys));
             }
         }
@@ -237,12 +249,13 @@ kernel void check_accelerated_multiply(device const float* left [[buffer(0)]],
     const ValueLayout held_values(lane);
     Wide scores = 0;
     multiply_accumulate<true, ExactLayout>(scores, load_queries(left, kTileSide, held, kTileSide),
-                              load_keys<false>(right, kTileSide, held, kKeyStep));
+                              load_keys<false>(right, CachedRows{kTileSide, 0, nullptr}, held,
+                                               kKeyStep));
     Wide combined = 0;
     UNROLL for (uint part = 0; part < kKeyStep / kTileSide; ++part) {
         multiply_accumulate<false, ValueLayout>(
             combined, weights_for(scores, part, held_values),
-            load_values<false>(values + part * kTileSide * kKeyStep, kKeyStep, held_values,
+            load_values<false>(values, CachedRows{kKeyStep, part * kTileSide, nullptr}, held_values,
                                kTileSide));
     }
     const RowValues largest = row_max(scores, RowValues(-INFINITY));
@@ -264,6 +277,7 @@ kernel void attend_prompt_accelerated(device const float* q [[buffer(0)]],
                                       device stored* output [[buffer(3)]],
                                       constant AttentionShape& shape [[buffer(4)]],
                                       constant uint& rows [[buffer(5)]],
+                                      device const uint* pages [[buffer(6), function_constant(kPaged)]],
                                       uint2 block [[threadgroup_position_in_grid]],
                                       uint2 blocks [[threadgroups_per_grid]],
                                       uint lane [[thread_index_in_simdgroup]]) {
@@ -293,14 +307,14 @@ kernel void attend_prompt_accelerated(device const float* q [[buffer(0)]],
 
     uint first_key = 0;
     for (; first_key + kKeyStep <= visible_keys; first_key += kKeyStep) {
-        const uint offset = cache_offset + first_key * width;
-        attention.add_keys<false>(k + offset, v + offset, width, held, kKeyStep, first_key,
+        attention.add_keys<false>(k + cache_offset, v + cache_offset,
+                                  CachedRows{width, first_key, pages}, held, kKeyStep,
                                   query_position);
     }
     if (first_key < visible_keys) {
-        const uint offset = cache_offset + first_key * width;
-        attention.add_keys<true>(k + offset, v + offset, width, held, visible_keys - first_key,
-                                 first_key, query_position);
+        attention.add_keys<true>(k + cache_offset, v + cache_offset,
+                                 CachedRows{width, first_key, pages}, held,
+                                 visible_keys - first_key, query_position);
     }
 
     UNROLL for (uint slot = 0; slot < kRowSlots; ++slot) {

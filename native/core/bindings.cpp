@@ -157,6 +157,7 @@ void bind_metal(py::module_& module) {
     using stride::metal::DeviceInfo;
     using stride::metal::KeyValueCache;
     using stride::metal::Model;
+    using stride::metal::PagedStorage;
     using stride::metal::Precision;
     using stride::metal::StepTiming;
 
@@ -183,10 +184,22 @@ void bind_metal(py::module_& module) {
         });
 
     py::class_<KeyValueCache>(module, "MetalKeyValueCache")
-        .def("truncate", &KeyValueCache::truncate, py::arg("tokens"))
+        .def("truncate", &KeyValueCache::truncate, py::arg("tokens"),
+             py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("committed_tokens", &KeyValueCache::committed_tokens)
         .def_property_readonly("capacity_tokens", &KeyValueCache::capacity_tokens)
         .def_property_readonly("storage_bytes", &KeyValueCache::storage_bytes);
+
+    py::class_<PagedStorage>(module, "MetalPagedStorage")
+        .def("open", &PagedStorage::open, py::arg("most_tokens"), py::keep_alive<0, 1>())
+        .def("usage", &PagedStorage::usage)
+        .def("contents",
+             [](const PagedStorage& storage) {
+                 const std::span<const std::byte> bytes = storage.contents();
+                 return py::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+             })
+        .def_property_readonly(
+            "storage_bytes", [](const PagedStorage& storage) { return storage.contents().size(); });
 
     py::class_<Model>(module, "MetalModel")
         .def(py::init([](const py::object& spec, const py::object& weights,
@@ -210,6 +223,9 @@ void bind_metal(py::module_& module) {
              py::arg("spec"), py::arg("weights"), py::arg("precision"), py::arg("tuning"))
         .def("create_cache", &Model::create_cache, py::arg("capacity_tokens"),
              py::keep_alive<0, 1>())
+        .def("create_paged_storage", &Model::create_paged_storage, py::arg("capacity_pages"),
+             py::arg("tokens_per_page"), py::keep_alive<0, 1>(),
+             py::call_guard<py::gil_scoped_release>())
         .def("forward", &forward<Model, KeyValueCache>, py::arg("ids").noconvert(),
              py::arg("cache"), py::arg("record") = py::none())
         .def("score", &score<Model, KeyValueCache>, py::arg("ids").noconvert(), py::arg("cache"),

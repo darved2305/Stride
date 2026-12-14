@@ -82,11 +82,10 @@ std::shared_ptr<PagedStorage> PagedStorage::create(const ModelShape& shape,
 
 PagedStorage::PagedStorage(const ModelShape& shape, std::size_t capacity_pages,
                            std::size_t tokens_per_page)
-    : shape_(shape),
-      capacity_pages_(capacity_pages),
-      tokens_per_page_(tokens_per_page),
-      pool_(capacity_pages, tokens_per_page) {
+    : shape_(shape), capacity_pages_(capacity_pages), tokens_per_page_(tokens_per_page) {
     shape.validate();
+    pages_ = SharedPages::create(capacity_pages, tokens_per_page,
+                                 [this](std::uint32_t page) { scrub(page); });
     const std::size_t tokens = checked_product(capacity_pages, tokens_per_page);
     storage_ = Buffer(checked_product(checked_product(2 * shape.layers, shape.kv_channels()),
                                       tokens));
@@ -96,23 +95,12 @@ PagedStorage::PagedStorage(const ModelShape& shape, std::size_t capacity_pages,
 }
 
 std::unique_ptr<PagedCache> PagedStorage::open(std::size_t most_tokens) {
-    const std::scoped_lock lock(pool_in_use_);
-    const std::optional<SequenceId> sequence = pool_.open(most_tokens);
-    if (!sequence) {
+    std::unique_ptr<PagedSequence> sequence = pages_->open(most_tokens);
+    if (sequence == nullptr) {
         return nullptr;
     }
-    try {
-        return std::unique_ptr<PagedCache>(
-            new PagedCache(shared_from_this(), most_tokens, *sequence));
-    } catch (...) {
-        pool_.close(*sequence);
-        throw;
-    }
-}
-
-PoolUsage PagedStorage::usage() const {
-    const std::scoped_lock lock(pool_in_use_);
-    return pool_.usage();
+    return std::unique_ptr<PagedCache>(
+        new PagedCache(shared_from_this(), most_tokens, std::move(sequence)));
 }
 
 Matrix PagedStorage::page_rows(std::size_t layer, std::size_t kind, std::size_t head,
@@ -122,57 +110,35 @@ Matrix PagedStorage::page_rows(std::size_t layer, std::size_t kind, std::size_t 
     return {storage_.span().subspan(index * elements, elements), {tokens_per_page_, shape_.head_width()}};
 }
 
-void PagedStorage::scrub_released() noexcept {
-    while (!pool_.unscrubbed().empty()) {
-        const PageHandle page = pool_.unscrubbed().back();
-        for (std::size_t layer = 0; layer < shape_.layers; ++layer) {
-            for (const std::size_t kind : {kKeys, kValues}) {
-                const Matrix first = page_rows(layer, kind, 0, page.id);
-                std::fill_n(first.data(), tokens_per_page_ * shape_.kv_channels(),
-                            std::numeric_limits<float>::quiet_NaN());
-            }
+void PagedStorage::scrub(std::uint32_t page) {
+    for (std::size_t layer = 0; layer < shape_.layers; ++layer) {
+        for (const std::size_t kind : {kKeys, kValues}) {
+            std::fill_n(page_rows(layer, kind, 0, page).data(),
+                        tokens_per_page_ * shape_.kv_channels(),
+                        std::numeric_limits<float>::quiet_NaN());
         }
-        pool_.finish_scrub(page);
     }
 }
 
 PagedCache::PagedCache(std::shared_ptr<PagedStorage> storage, std::size_t most_tokens,
-                       SequenceId sequence)
+                       std::unique_ptr<PagedSequence> sequence)
     : SequenceCache(storage->shape_, most_tokens),
       storage_(std::move(storage)),
-      sequence_(sequence) {}
-
-PagedCache::~PagedCache() {
-    const std::scoped_lock lock(storage_->pool_in_use_);
-    storage_->pool_.close(sequence_);
-    storage_->scrub_released();
-}
+      sequence_(std::move(sequence)) {}
 
 void PagedCache::truncate(std::size_t tokens) {
-    const std::scoped_lock lock(in_use_, storage_->pool_in_use_);
-    storage_->pool_.truncate(sequence_, tokens);
-    committed_tokens_ = tokens;
+    const std::scoped_lock lock(in_use_);
+    sequence_->truncate(tokens);
 }
 
 void PagedCache::begin_step(std::size_t rows) {
     std::unique_lock gathered(storage_->gathered_in_use_);
-    const std::scoped_lock lock(storage_->pool_in_use_);
-    step_ = storage_->pool_.reserve(sequence_, rows);
-    step_pages_ = storage_->pool_.step_pages(step_);
-    step_rows_ = rows;
+    step_pages_ = sequence_->begin_step(rows);
     step_lock_ = std::move(gathered);
 }
 
 void PagedCache::finish_step(bool succeeded) noexcept {
-    {
-        const std::scoped_lock lock(storage_->pool_in_use_);
-        if (succeeded) {
-            storage_->pool_.commit(step_);
-            committed_tokens_ += step_rows_;
-        } else {
-            storage_->pool_.abort(step_);
-        }
-    }
+    sequence_->finish_step(succeeded);
     step_pages_ = {};
     step_lock_.unlock();
 }
@@ -186,7 +152,7 @@ void PagedCache::scatter(std::size_t layer, std::size_t kind, std::size_t head,
                          ConstMatrix rows) {
     const std::size_t page_tokens = storage_->tokens_per_page_;
     for (std::size_t done = 0; done < rows.extent(0);) {
-        const std::size_t position = committed_tokens_ + done;
+        const std::size_t position = committed_tokens() + done;
         const std::size_t offset = position % page_tokens;
         const std::size_t count = std::min(page_tokens - offset, rows.extent(0) - done);
         const Matrix page =

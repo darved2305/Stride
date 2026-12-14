@@ -213,4 +213,72 @@ const PagePool::Step& PagePool::find(StepId step) const {
     return found->second;
 }
 
+std::shared_ptr<SharedPages> SharedPages::create(std::size_t capacity_pages,
+                                                 std::size_t tokens_per_page, Scrub scrub) {
+    return std::shared_ptr<SharedPages>(
+        new SharedPages(capacity_pages, tokens_per_page, std::move(scrub)));
+}
+
+SharedPages::SharedPages(std::size_t capacity_pages, std::size_t tokens_per_page, Scrub scrub)
+    : pool_(capacity_pages, tokens_per_page), scrub_(std::move(scrub)) {}
+
+std::unique_ptr<PagedSequence> SharedPages::open(std::size_t most_tokens) {
+    const std::scoped_lock lock(in_use_);
+    const std::optional<SequenceId> id = pool_.open(most_tokens);
+    if (!id) {
+        return nullptr;
+    }
+    try {
+        return std::unique_ptr<PagedSequence>(new PagedSequence(shared_from_this(), *id));
+    } catch (...) {
+        pool_.close(*id);
+        throw;
+    }
+}
+
+PoolUsage SharedPages::usage() const {
+    const std::scoped_lock lock(in_use_);
+    return pool_.usage();
+}
+
+void SharedPages::scrub_released() noexcept {
+    while (!pool_.unscrubbed().empty()) {
+        const PageHandle page = pool_.unscrubbed().back();
+        scrub_(page.id);
+        pool_.finish_scrub(page);
+    }
+}
+
+PagedSequence::PagedSequence(std::shared_ptr<SharedPages> shared, SequenceId id)
+    : shared_(std::move(shared)), id_(id) {}
+
+PagedSequence::~PagedSequence() {
+    const std::scoped_lock lock(shared_->in_use_);
+    shared_->pool_.close(id_);
+    shared_->scrub_released();
+}
+
+void PagedSequence::truncate(std::size_t tokens) {
+    const std::scoped_lock lock(shared_->in_use_);
+    shared_->pool_.truncate(id_, tokens);
+    committed_tokens_ = tokens;
+}
+
+std::span<const PageHandle> PagedSequence::begin_step(std::size_t rows) {
+    const std::scoped_lock lock(shared_->in_use_);
+    step_ = shared_->pool_.reserve(id_, rows);
+    step_rows_ = rows;
+    return shared_->pool_.step_pages(step_);
+}
+
+void PagedSequence::finish_step(bool succeeded) noexcept {
+    const std::scoped_lock lock(shared_->in_use_);
+    if (succeeded) {
+        shared_->pool_.commit(step_);
+        committed_tokens_ += step_rows_;
+    } else {
+        shared_->pool_.abort(step_);
+    }
+}
+
 }

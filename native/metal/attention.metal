@@ -3,6 +3,7 @@ kernel void attend_rows(device const float* q [[buffer(0)]],
                         device const stored* v [[buffer(2)]],
                         device stored* output [[buffer(3)]],
                         constant AttentionShape& shape [[buffer(4)]],
+                        device const uint* pages [[buffer(6), function_constant(kPaged)]],
                         threadgroup float* largest_scores [[threadgroup(0)]],
                         threadgroup float* normalizers [[threadgroup(1)]],
                         threadgroup float4* weighted_values [[threadgroup(2)]],
@@ -37,8 +38,9 @@ kernel void attend_rows(device const float* q [[buffer(0)]],
     float largest = -MAXFLOAT;
     float normalizer = 0;
     for (uint key = thread_index; key < visible_keys; key += threads) {
-        device const packed_float4* key_vectors = keys + key * HEAD_VECTORS;
-        device const packed_vec<stored, 4>* value_vectors = values + key * HEAD_VECTORS;
+        const uint first_vector = stored_row(pages, key) * HEAD_VECTORS;
+        device const packed_float4* key_vectors = keys + first_vector;
+        device const packed_vec<stored, 4>* value_vectors = values + first_vector;
         float score = 0;
         for (uint index = 0; index < HEAD_VECTORS; ++index) {
             score += dot(scaled_query[index], float4(key_vectors[index]));
@@ -215,6 +217,7 @@ kernel void attend_prompt(device const float* q [[buffer(0)]],
                           device stored* output [[buffer(3)]],
                           constant AttentionShape& shape [[buffer(4)]],
                           constant uint& rows [[buffer(5)]],
+                          device const uint* pages [[buffer(6), function_constant(kPaged)]],
                           threadgroup float* memory [[threadgroup(0)]],
                           uint2 block [[threadgroup_position_in_grid]],
                           uint2 blocks [[threadgroups_per_grid]],
@@ -266,9 +269,10 @@ kernel void attend_prompt(device const float* q [[buffer(0)]],
              index += threads) {
             const uint key_in_block = index / HEAD_VECTORS;
             const uint key = first_key + key_in_block;
-            const uint source = (cache_offset + key * width) / 4 + index % HEAD_VECTORS;
-            const uint target = key_in_block * kTileVectors + index % HEAD_VECTORS;
             const bool present = key < visible_keys;
+            const uint source_row = present ? stored_row(pages, key) : 0;
+            const uint source = (cache_offset + source_row * width) / 4 + index % HEAD_VECTORS;
+            const uint target = key_in_block * kTileVectors + index % HEAD_VECTORS;
             key_vectors[target] = present ? float4(k_vectors[source]) : float4(0);
             value_vectors[target] = present ? float4(v_vectors[source]) : float4(0);
         }

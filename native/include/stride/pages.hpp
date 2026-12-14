@@ -1,7 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -103,6 +107,53 @@ private:
     std::size_t promised_pages_ = 0;
     std::size_t draining_pages_ = 0;
     std::size_t most_used_pages_ = 0;
+};
+
+class PagedSequence;
+
+class SharedPages : public std::enable_shared_from_this<SharedPages> {
+public:
+    using Scrub = std::function<void(std::uint32_t page)>;
+
+    static std::shared_ptr<SharedPages> create(std::size_t capacity_pages,
+                                               std::size_t tokens_per_page, Scrub scrub);
+
+    std::unique_ptr<PagedSequence> open(std::size_t most_tokens);
+    PoolUsage usage() const;
+
+private:
+    friend class PagedSequence;
+
+    SharedPages(std::size_t capacity_pages, std::size_t tokens_per_page, Scrub scrub);
+
+    void scrub_released() noexcept;
+
+    PagePool pool_;
+    Scrub scrub_;
+    mutable std::mutex in_use_;
+};
+
+class PagedSequence {
+public:
+    ~PagedSequence();
+    PagedSequence(const PagedSequence&) = delete;
+    PagedSequence& operator=(const PagedSequence&) = delete;
+
+    void truncate(std::size_t tokens);
+    std::size_t committed_tokens() const { return committed_tokens_; }
+    std::span<const PageHandle> begin_step(std::size_t rows);
+    void finish_step(bool succeeded) noexcept;
+
+private:
+    friend class SharedPages;
+
+    PagedSequence(std::shared_ptr<SharedPages> shared, SequenceId id);
+
+    std::shared_ptr<SharedPages> shared_;
+    SequenceId id_;
+    StepId step_{};
+    std::size_t step_rows_ = 0;
+    std::atomic<std::size_t> committed_tokens_ = 0;
 };
 
 }

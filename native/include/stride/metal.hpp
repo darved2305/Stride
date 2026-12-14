@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "stride/model.hpp"
+#include "stride/pages.hpp"
 #include "stride/weights.hpp"
 
 namespace stride::metal {
@@ -47,6 +48,7 @@ struct StepTiming {
 };
 
 class Model;
+class PagedStorage;
 
 class KeyValueCache {
 public:
@@ -59,16 +61,38 @@ public:
 
 private:
     friend class Model;
+    friend class PagedStorage;
     struct Storage;
 
     KeyValueCache(const Model* owner, std::size_t capacity_tokens,
-                  std::unique_ptr<Storage> storage);
+                  std::shared_ptr<Storage> storage,
+                  std::unique_ptr<PagedSequence> sequence = nullptr);
 
     const Model* owner_;
     std::size_t capacity_tokens_;
     std::size_t committed_tokens_ = 0;
-    std::unique_ptr<Storage> storage_;
+    std::shared_ptr<Storage> storage_;
+    std::unique_ptr<PagedSequence> sequence_;
     std::mutex in_use_;
+};
+
+class PagedStorage {
+public:
+    std::unique_ptr<KeyValueCache> open(std::size_t most_tokens);
+    PoolUsage usage() const { return pages_->usage(); }
+    std::span<const std::byte> contents() const;
+
+private:
+    friend class Model;
+
+    PagedStorage(const Model* owner, std::size_t most_positions,
+                 std::shared_ptr<KeyValueCache::Storage> storage,
+                 std::shared_ptr<SharedPages> pages);
+
+    const Model* owner_;
+    std::size_t most_positions_;
+    std::shared_ptr<KeyValueCache::Storage> storage_;
+    std::shared_ptr<SharedPages> pages_;
 };
 
 class Model {
@@ -78,6 +102,8 @@ public:
     ~Model();
 
     std::unique_ptr<KeyValueCache> create_cache(std::size_t capacity_tokens);
+    std::unique_ptr<PagedStorage> create_paged_storage(std::size_t capacity_pages,
+                                                       std::size_t tokens_per_page);
     std::vector<float> forward(std::span<const std::int64_t> ids, KeyValueCache& cache,
                                const Recorder& record, std::size_t logit_rows = 1);
     DeviceInfo device_info() const;
@@ -89,6 +115,8 @@ public:
 
 private:
     struct State;
+
+    std::shared_ptr<KeyValueCache::Storage> allocate_storage(std::size_t rows) const;
 
     std::unique_ptr<State> state_;
 };

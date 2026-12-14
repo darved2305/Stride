@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -30,6 +31,8 @@ constexpr double kExactProductTolerance = 1e-6;
 constexpr double kRelaxedProductTolerance = 1e-3;
 constexpr std::size_t kMaxRowsPerKernel = 8;
 constexpr float kLargestInt8 = 127;
+constexpr NSUInteger kPageTableIndex = 6;
+constexpr int kScrubbedByte = 0xFF;
 constexpr std::uint32_t kEveryLayerFinite = std::numeric_limits<std::uint32_t>::max();
 
 struct ProjectionShape {
@@ -242,7 +245,20 @@ struct KeyValueCache::Storage {
     id<MTLBuffer> buffer;
     std::size_t layer_key_bytes;
     std::size_t layer_value_bytes;
+    std::size_t rows;
+    std::size_t tokens_per_page = 0;
 };
+
+namespace {
+
+struct CacheKernels {
+    id<MTLComputePipelineState> append_keys_and_values;
+    id<MTLComputePipelineState> attend_rows;
+    id<MTLComputePipelineState> attend_prompt;
+    id<MTLComputePipelineState> attend_prompt_accelerated = nil;
+};
+
+}
 
 struct Model::State {
     State(const ModelShape& model_shape, const ModelWeights& weights, Precision storage,
@@ -254,9 +270,13 @@ struct Model::State {
     Tensor upload(std::initializer_list<WeightTensor> stacked) const;
     Tensor upload_matrix(std::initializer_list<WeightTensor> stacked) const;
     id<MTLComputePipelineState> pipeline(NSString* name, std::uint32_t scored_rows = 1) const;
+    id<MTLComputePipelineState> build(id<MTLLibrary> source, NSString* name,
+                                      std::uint32_t scored_rows, std::uint32_t page_tokens) const;
+    CacheKernels build_cache_kernels(std::size_t tokens_per_page) const;
+    std::size_t prompt_attention_threads(const CacheKernels& kernels) const;
     void prepare_accelerated_attention(MTLCompileOptions* options);
     void prepare(std::size_t rows, std::size_t visible_tokens);
-    void prepare_inputs(std::size_t rows);
+    void prepare_inputs(std::size_t rows, std::size_t pages);
     Tensor slot(std::size_t index, std::size_t rows, std::size_t columns) const;
 
 
@@ -267,6 +287,7 @@ struct Model::State {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
+    id<MTLLibrary> accelerated_library = nil;
     id<MTLComputePipelineState> embed;
     id<MTLComputePipelineState> add_bias;
     id<MTLComputePipelineState> silu_product;
@@ -278,12 +299,10 @@ struct Model::State {
     id<MTLComputePipelineState> expand_int8;
     std::array<id<MTLComputePipelineState>, kMaxRowsPerKernel> project_rows_int8;
     id<MTLComputePipelineState> rotate;
-    id<MTLComputePipelineState> append_keys_and_values;
-    id<MTLComputePipelineState> attend_rows;
-    id<MTLComputePipelineState> attend_prompt;
+    CacheKernels contiguous_kernels;
+    std::map<std::size_t, CacheKernels> paged_kernels;
     std::size_t prompt_attention_bytes = 0;
     bool fused_prompt_attention = false;
-    id<MTLComputePipelineState> attend_prompt_accelerated = nil;
     bool accelerated_prompt_attention = false;
     id<MTLComputePipelineState> split_queries;
     id<MTLComputePipelineState> causal_weights;
@@ -538,20 +557,17 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
         project_rows_int8[index] = pipeline(@"project_rows_int8", narrow(index + 1));
     }
     rotate = pipeline(@"rotate");
-    append_keys_and_values = pipeline(@"append_keys_and_values");
-    attend_rows = pipeline(@"attend_rows");
-    attend_prompt = pipeline(@"attend_prompt");
+    prepare_accelerated_attention(options);
+    contiguous_kernels = build_cache_kernels(0);
     const std::size_t width = shape.head_width();
-    const std::size_t simdgroups =
-        shape.query_heads / shape.kv_heads * tuning.prompt_attention_rows / kMatrixSide;
-    const std::size_t lanes = attend_prompt.threadExecutionWidth;
     prompt_attention_bytes =
         2 * tuning.prompt_attention_keys * (width + 4 * kTilePaddingVectors) * sizeof(float);
-    fused_prompt_attention = width % kMatrixSide == 0 && lanes == kMatrixLanes &&
+    fused_prompt_attention = width % kMatrixSide == 0 &&
+                             contiguous_kernels.attend_prompt.threadExecutionWidth == kMatrixLanes &&
                              prompt_attention_bytes <= device.maxThreadgroupMemoryLength &&
-                             simdgroups * lanes <= attend_prompt.maxTotalThreadsPerThreadgroup &&
+                             prompt_attention_threads(contiguous_kernels) <=
+                                 contiguous_kernels.attend_prompt.maxTotalThreadsPerThreadgroup &&
                              matrix_layout_matches(queue, pipeline(@"probe_matrix_layout"));
-    prepare_accelerated_attention(options);
     fused_prompt_attention = fused_prompt_attention || accelerated_prompt_attention;
     split_queries = pipeline(@"split_queries");
     causal_weights = pipeline(@"causal_weights");
@@ -718,13 +734,12 @@ void Model::State::prepare_accelerated_attention(MTLCompileOptions* options) {
         if (accelerated == nil) {
             return;
         }
-        const auto build = [&](NSString* name) {
-            return [device newComputePipelineStateWithFunction:[accelerated newFunctionWithName:name]
-                                                         error:&error];
-        };
-        const id<MTLComputePipelineState> kernel = build(@"attend_prompt_accelerated");
-        const id<MTLComputePipelineState> check = build(@"check_accelerated_multiply");
-        if (kernel == nil || check == nil) {
+        id<MTLComputePipelineState> kernel = nil;
+        id<MTLComputePipelineState> check = nil;
+        try {
+            kernel = build(accelerated, @"attend_prompt_accelerated", 1, 0);
+            check = build(accelerated, @"check_accelerated_multiply", 1, 0);
+        } catch (const std::runtime_error&) {
             return;
         }
         const double value_tolerance = precision == Precision::float32 ? kExactProductTolerance
@@ -734,20 +749,22 @@ void Model::State::prepare_accelerated_attention(MTLCompileOptions* options) {
             !accelerated_multiply_matches(queue, check, value_tolerance)) {
             return;
         }
-        attend_prompt_accelerated = kernel;
+        accelerated_library = accelerated;
         accelerated_prompt_attention = true;
     }
 #endif
 }
 
-id<MTLComputePipelineState> Model::State::pipeline(NSString* name,
-                                                    std::uint32_t scored_rows) const {
+id<MTLComputePipelineState> Model::State::build(id<MTLLibrary> source, NSString* name,
+                                                std::uint32_t scored_rows,
+                                                std::uint32_t page_tokens) const {
     NSError* error = nil;
     MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
     [constants setConstantValue:&scored_rows type:MTLDataTypeUInt atIndex:0];
-    const id<MTLFunction> function = [library newFunctionWithName:name
-                                                   constantValues:constants
-                                                            error:&error];
+    [constants setConstantValue:&page_tokens type:MTLDataTypeUInt atIndex:1];
+    const id<MTLFunction> function = [source newFunctionWithName:name
+                                                  constantValues:constants
+                                                           error:&error];
     const id<MTLComputePipelineState> state =
         function == nil ? nil : [device newComputePipelineStateWithFunction:function error:&error];
     if (state == nil) {
@@ -757,13 +774,35 @@ id<MTLComputePipelineState> Model::State::pipeline(NSString* name,
     return state;
 }
 
+id<MTLComputePipelineState> Model::State::pipeline(NSString* name,
+                                                   std::uint32_t scored_rows) const {
+    return build(library, name, scored_rows, 0);
+}
+
+CacheKernels Model::State::build_cache_kernels(std::size_t tokens_per_page) const {
+    const std::uint32_t page_tokens = narrow(tokens_per_page);
+    CacheKernels kernels{build(library, @"append_keys_and_values", 1, page_tokens),
+                         build(library, @"attend_rows", 1, page_tokens),
+                         build(library, @"attend_prompt", 1, page_tokens)};
+    if (accelerated_prompt_attention) {
+        kernels.attend_prompt_accelerated =
+            build(accelerated_library, @"attend_prompt_accelerated", 1, page_tokens);
+    }
+    return kernels;
+}
+
+std::size_t Model::State::prompt_attention_threads(const CacheKernels& kernels) const {
+    return shape.query_heads / shape.kv_heads * tuning.prompt_attention_rows / kMatrixSide *
+           kernels.attend_prompt.threadExecutionWidth;
+}
+
 void Model::State::prepare(std::size_t rows, std::size_t visible_tokens) {
     plan = plan_scratch(shape, tuning, precision, fused_prompt_attention, rows, visible_tokens);
     grow(scratch, checked_product(plan.capacity_elements, sizeof(float)));
 }
 
-void Model::State::prepare_inputs(std::size_t rows) {
-    grow(inputs, checked_product(1 + checked_product(rows, 1 + shape.head_width()),
+void Model::State::prepare_inputs(std::size_t rows, std::size_t pages) {
+    grow(inputs, checked_product(1 + pages + checked_product(rows, 1 + shape.head_width()),
                                  sizeof(float)));
 }
 
@@ -785,8 +824,12 @@ std::vector<float> read(const Tensor& tensor) {
 }
 
 KeyValueCache::KeyValueCache(const Model* owner, std::size_t capacity_tokens,
-                             std::unique_ptr<Storage> storage)
-    : owner_(owner), capacity_tokens_(capacity_tokens), storage_(std::move(storage)) {}
+                             std::shared_ptr<Storage> storage,
+                             std::unique_ptr<PagedSequence> sequence)
+    : owner_(owner),
+      capacity_tokens_(capacity_tokens),
+      storage_(std::move(storage)),
+      sequence_(std::move(sequence)) {}
 
 KeyValueCache::~KeyValueCache() = default;
 
@@ -794,6 +837,9 @@ void KeyValueCache::truncate(std::size_t tokens) {
     const std::scoped_lock lock(in_use_);
     if (tokens > committed_tokens_) {
         throw std::invalid_argument("cannot keep more tokens than the cache holds");
+    }
+    if (sequence_ != nullptr) {
+        sequence_->truncate(tokens);
     }
     committed_tokens_ = tokens;
 }
@@ -817,14 +863,90 @@ std::unique_ptr<KeyValueCache> Model::create_cache(std::size_t capacity_tokens) 
         throw std::invalid_argument("cache capacity must be between 1 and " +
                                     std::to_string(shape.max_positions) + " tokens");
     }
-    const std::size_t layer_elements = checked_product(shape.kv_channels(), capacity_tokens);
+    return std::unique_ptr<KeyValueCache>(
+        new KeyValueCache(this, capacity_tokens, allocate_storage(capacity_tokens)));
+}
+
+std::shared_ptr<KeyValueCache::Storage> Model::allocate_storage(std::size_t rows) const {
+    const ModelShape& shape = state_->shape;
+    const std::size_t layer_elements = checked_product(shape.kv_channels(), rows);
     const std::size_t key_bytes = checked_product(layer_elements, sizeof(float));
     const std::size_t value_bytes = checked_product(layer_elements, state_->stored_element_bytes);
-    auto storage = std::make_unique<KeyValueCache::Storage>(KeyValueCache::Storage{
-        state_->allocate(checked_product(shape.layers, key_bytes + value_bytes)), key_bytes,
-        value_bytes});
+    return std::make_shared<KeyValueCache::Storage>(KeyValueCache::Storage{
+        state_->allocate(checked_product(shape.layers, checked_sum(key_bytes, value_bytes))),
+        key_bytes, value_bytes, rows});
+}
+
+std::unique_ptr<PagedStorage> Model::create_paged_storage(std::size_t capacity_pages,
+                                                          std::size_t tokens_per_page) {
+    State& state = *state_;
+    const std::scoped_lock lock(state.in_use);
+    const ModelShape shape = state.shape;
+    const std::size_t rows = checked_product(capacity_pages, tokens_per_page);
+    if (rows == 0 || rows > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument("page pool dimensions are out of range");
+    }
+    if (!state.paged_kernels.contains(tokens_per_page)) {
+        const CacheKernels kernels = state.build_cache_kernels(tokens_per_page);
+        if (state.prompt_attention_threads(kernels) >
+                kernels.attend_prompt.maxTotalThreadsPerThreadgroup ||
+            (state.accelerated_prompt_attention &&
+             kernels.attend_prompt_accelerated.threadExecutionWidth != kMatrixLanes)) {
+            throw std::runtime_error("this GPU cannot run paged attention with these settings");
+        }
+        state.paged_kernels.emplace(tokens_per_page, kernels);
+    }
+    const auto storage = allocate_storage(rows);
+    storage->tokens_per_page = tokens_per_page;
+    const auto scrub = [storage, shape](std::uint32_t page) {
+        auto* bytes = static_cast<std::byte*>(storage->buffer.contents);
+        const std::size_t pages = storage->rows / storage->tokens_per_page;
+        for (std::size_t layer = 0; layer < shape.layers; ++layer) {
+            const std::size_t first_value = shape.layers * storage->layer_key_bytes;
+            for (const auto& [first, layer_bytes] :
+                 {std::pair(layer * storage->layer_key_bytes, storage->layer_key_bytes),
+                  std::pair(first_value + layer * storage->layer_value_bytes,
+                            storage->layer_value_bytes)}) {
+                const std::size_t head_bytes = layer_bytes / shape.kv_heads;
+                const std::size_t page_bytes = head_bytes / pages;
+                for (std::size_t head = 0; head < shape.kv_heads; ++head) {
+                    std::memset(bytes + first + head * head_bytes + page * page_bytes,
+                                kScrubbedByte, page_bytes);
+                }
+            }
+        }
+    };
+    for (std::size_t page = 0; page < capacity_pages; ++page) {
+        scrub(static_cast<std::uint32_t>(page));
+    }
+    return std::unique_ptr<PagedStorage>(
+        new PagedStorage(this, shape.max_positions, storage,
+                         SharedPages::create(capacity_pages, tokens_per_page, scrub)));
+}
+
+PagedStorage::PagedStorage(const Model* owner, std::size_t most_positions,
+                           std::shared_ptr<KeyValueCache::Storage> storage,
+                           std::shared_ptr<SharedPages> pages)
+    : owner_(owner),
+      most_positions_(most_positions),
+      storage_(std::move(storage)),
+      pages_(std::move(pages)) {}
+
+std::span<const std::byte> PagedStorage::contents() const {
+    return {static_cast<const std::byte*>(storage_->buffer.contents), storage_->buffer.length};
+}
+
+std::unique_ptr<KeyValueCache> PagedStorage::open(std::size_t most_tokens) {
+    if (most_tokens == 0 || most_tokens > most_positions_) {
+        throw std::invalid_argument("cache capacity must be between 1 and " +
+                                    std::to_string(most_positions_) + " tokens");
+    }
+    std::unique_ptr<PagedSequence> sequence = pages_->open(most_tokens);
+    if (sequence == nullptr) {
+        return nullptr;
+    }
     return std::unique_ptr<KeyValueCache>(
-        new KeyValueCache(this, capacity_tokens, std::move(storage)));
+        new KeyValueCache(owner_, most_tokens, storage_, std::move(sequence)));
 }
 
 StepTiming Model::last_step() const {
@@ -851,9 +973,10 @@ void Model::set_profiling(bool enabled) {
 }
 
 DeviceInfo Model::device_info() const {
+    const CacheKernels& kernels = state_->contiguous_kernels;
     return {state_->device.name.UTF8String, state_->device.recommendedMaxWorkingSetSize,
-            state_->device.currentAllocatedSize, state_->attend_rows.threadExecutionWidth,
-            state_->attend_rows.maxTotalThreadsPerThreadgroup,
+            state_->device.currentAllocatedSize, kernels.attend_rows.threadExecutionWidth,
+            kernels.attend_rows.maxTotalThreadsPerThreadgroup,
             has_matrix_accelerators(state_->device)};
 }
 
@@ -988,27 +1111,70 @@ void encode_rotation(const State& state, Submission& submission, const Tensor& h
     dispatch_elements(encoder, state.rotate, heads.columns / 2, heads.rows);
 }
 
+struct CacheView {
+    Tensor keys;
+    Tensor values;
+    Tensor pages;
+    const CacheKernels& kernels;
+};
+
+void bind_pages(id<MTLComputeCommandEncoder> encoder, const CacheView& cache) {
+    if (cache.pages.rows != 0) {
+        [encoder setBuffer:cache.pages.buffer
+                    offset:cache.pages.offset_bytes
+                   atIndex:kPageTableIndex];
+    }
+}
+
+class StepPages {
+public:
+    StepPages(PagedSequence* sequence, std::size_t rows) : sequence_(sequence) {
+        if (sequence_ != nullptr) {
+            pages_ = sequence_->begin_step(rows);
+        }
+    }
+    StepPages(const StepPages&) = delete;
+    StepPages& operator=(const StepPages&) = delete;
+    ~StepPages() { finish(false); }
+
+    void finish(bool succeeded) {
+        if (sequence_ != nullptr) {
+            sequence_->finish_step(succeeded);
+            sequence_ = nullptr;
+        }
+    }
+    std::span<const PageHandle> pages() const { return pages_; }
+
+private:
+    PagedSequence* sequence_;
+    std::span<const PageHandle> pages_;
+};
+
 template <typename State>
-void encode_append(const State& state, Submission& submission, const Tensor& k, const Tensor& v,
-                   const Tensor& keys, const Tensor& values, const AttentionShape& shape) {
-    const id<MTLComputeCommandEncoder> encoder = submission.compute(state.append_keys_and_values);
-    bind(encoder, {k, v, keys, values});
+void encode_append(const State&, Submission& submission, const Tensor& k, const Tensor& v,
+                   const CacheView& cache, const AttentionShape& shape) {
+    const id<MTLComputePipelineState> append = cache.kernels.append_keys_and_values;
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(append);
+    bind(encoder, {k, v, cache.keys, cache.values});
     bind_value(encoder, shape, 4);
-    dispatch_elements(encoder, state.append_keys_and_values, k.columns, k.rows);
+    bind_pages(encoder, cache);
+    dispatch_elements(encoder, append, k.columns, k.rows);
 }
 
 template <typename State>
 void encode_direct_attention(const State& state, Submission& submission, const Tensor& q,
-                                 const Tensor& keys, const Tensor& values, const Tensor& attended,
-                                 const AttentionShape& shape) {
-    const id<MTLComputeCommandEncoder> encoder = submission.compute(state.attend_rows);
-    bind(encoder, {q, keys, values, attended});
+                             const CacheView& cache, const Tensor& attended,
+                             const AttentionShape& shape) {
+    const id<MTLComputePipelineState> attend_rows = cache.kernels.attend_rows;
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(attend_rows);
+    bind(encoder, {q, cache.keys, cache.values, attended});
     bind_value(encoder, shape, 4);
+    bind_pages(encoder, cache);
     const std::size_t sum_bytes = shape.head_width * sizeof(float);
     const std::size_t threads =
-        group_threads(state.attend_rows, state.tuning.decode_threads_per_head,
+        group_threads(attend_rows, state.tuning.decode_threads_per_head,
                       2 * kMemoryAlignment + sum_bytes);
-    const std::size_t groups = threads / state.attend_rows.threadExecutionWidth;
+    const std::size_t groups = threads / attend_rows.threadExecutionWidth;
     [encoder setThreadgroupMemoryLength:groups * kMemoryAlignment atIndex:0];
     [encoder setThreadgroupMemoryLength:groups * kMemoryAlignment atIndex:1];
     [encoder setThreadgroupMemoryLength:groups * sum_bytes atIndex:2];
@@ -1023,13 +1189,14 @@ Tensor matrix_at(const Tensor& tensor, std::size_t element_offset, std::size_t e
 
 template <typename State>
 void encode_prompt_attention(const State& state, Submission& submission, const Tensor& q,
-                             const Tensor& keys, const Tensor& values, const Tensor& attended,
+                             const CacheView& cache, const Tensor& attended,
                              const AttentionShape& shape) {
     const bool accelerated = state.accelerated_prompt_attention;
-    const id<MTLComputeCommandEncoder> encoder =
-        submission.compute(accelerated ? state.attend_prompt_accelerated : state.attend_prompt);
-    bind(encoder, {q, keys, values, attended});
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(
+        accelerated ? cache.kernels.attend_prompt_accelerated : cache.kernels.attend_prompt);
+    bind(encoder, {q, cache.keys, cache.values, attended});
     bind_value(encoder, shape, 4);
+    bind_pages(encoder, cache);
     bind_value(encoder, narrow(q.rows), 5);
     if (accelerated) {
         const std::size_t blocks = (q.rows + kAcceleratedTileSide - 1) / kAcceleratedTileSide;
@@ -1039,8 +1206,7 @@ void encode_prompt_attention(const State& state, Submission& submission, const T
     }
     [encoder setThreadgroupMemoryLength:state.prompt_attention_bytes atIndex:0];
     const std::size_t block_rows = state.tuning.prompt_attention_rows;
-    const std::size_t threads = shape.query_heads / shape.kv_heads * block_rows / kMatrixSide *
-                                state.attend_prompt.threadExecutionWidth;
+    const std::size_t threads = state.prompt_attention_threads(cache.kernels);
     [encoder dispatchThreadgroups:MTLSizeMake((q.rows + block_rows - 1) / block_rows,
                                               shape.kv_heads, 1)
             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
@@ -1147,6 +1313,11 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
         }
     }
 
+    StepPages step(cache.sequence_.get(), ids.size());
+    const KeyValueCache::Storage& storage = *cache.storage_;
+    const CacheKernels& kernels = cache.sequence_ == nullptr
+                                      ? state.contiguous_kernels
+                                      : state.paged_kernels.at(storage.tokens_per_page);
     @autoreleasepool {
         const std::size_t channels = shape.channels;
         const std::size_t width = shape.head_width();
@@ -1181,7 +1352,7 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
             submission_rows(state.tuning, state.fused_prompt_attention, cache.committed_tokens_ + ids.size());
         const std::size_t largest_chunk = std::min(rows_per_submission, ids.size());
         state.prepare(largest_chunk, cache.committed_tokens_ + ids.size());
-        state.prepare_inputs(ids.size());
+        state.prepare_inputs(ids.size(), step.pages().size());
         state.grow(state.outputs, checked_product(checked_product(logit_rows, shape.vocabulary_rows),
                                                   sizeof(float)));
         const std::size_t first_scored = ids.size() - logit_rows;
@@ -1204,6 +1375,10 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
             return Tensor{state.inputs, first_word * sizeof(float), rows, columns};
         };
         const Tensor nonfinite_layer = input(0, 1, 1);
+        const std::size_t page_start = sine_start + ids.size() * half_width;
+        std::ranges::transform(step.pages(), input_words + page_start,
+                               [](const PageHandle& page) { return page.id; });
+        const Tensor page_table = input(page_start, step.pages().size(), 1);
 
         for (std::size_t start = 0; start < ids.size(); start += rows_per_submission) {
             const std::size_t rows = std::min(rows_per_submission, ids.size() - start);
@@ -1211,7 +1386,7 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
             const bool last_chunk = start + rows == ids.size();
             const AttentionShape attention{narrow(shape.query_heads), narrow(shape.kv_heads),
                                            narrow(width), narrow(cached_tokens),
-                                           narrow(cache.capacity_tokens_)};
+                                           narrow(storage.rows)};
             state.prepare(rows, cached_tokens + rows);
             const Tensor hidden = state.slot(kHidden, rows, channels);
             const Tensor id_slot = input(1 + start, rows, 1);
@@ -1235,12 +1410,12 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
 
             for (std::size_t layer = 0; layer < shape.layers; ++layer) {
                 const LayerBuffers& weights = state.layers[layer];
-                const KeyValueCache::Storage& storage = *cache.storage_;
                 const Tensor keys{storage.buffer, layer * storage.layer_key_bytes, 1, 1};
                 const Tensor values{storage.buffer,
                                     shape.layers * storage.layer_key_bytes +
                                         layer * storage.layer_value_bytes,
                                     1, 1};
+                const CacheView cached{keys, values, page_table, kernels};
 
                 const Tensor normalized = state.slot(kNormalized, rows, channels);
                 encode_norm(state, submission, hidden, weights.input_norm, normalized);
@@ -1259,16 +1434,15 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
                 observe("q_rotated", q);
                 observe("k_rotated", k);
                 observe("v", v);
-                encode_append(state, submission, k, v, keys, values, attention);
+                encode_append(state, submission, k, v, cached, attention);
 
                 const Tensor attended = state.slot(kAttended, rows, channels);
-                if (rows == 1 || ids.size() <= state.tuning.direct_rows) {
-                    encode_direct_attention(state, submission, q, keys, values, attended,
-                                                attention);
+                if (rows == 1 || ids.size() <= state.tuning.direct_rows ||
+                    (cache.sequence_ != nullptr && !state.fused_prompt_attention)) {
+                    encode_direct_attention(state, submission, q, cached, attended, attention);
                 } else {
                     if (state.fused_prompt_attention) {
-                        encode_prompt_attention(state, submission, q, keys, values, attended,
-                                                attention);
+                        encode_prompt_attention(state, submission, q, cached, attended, attention);
                     } else {
                         encode_batched_attention(state, submission, q, keys, values, attended,
                                              attention);
@@ -1328,6 +1502,7 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, KeyValueCac
                 }
                 std::vector<float> result =
                     read({state.outputs, 0, logit_rows, shape.vocabulary_rows});
+                step.finish(true);
                 cache.committed_tokens_ += ids.size();
                 const auto seconds = [](auto duration) {
                     return std::chrono::duration<double>(duration).count();

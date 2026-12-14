@@ -16,10 +16,10 @@ kernel void rotate(device float* heads [[buffer(0)]],
     *second = a * sine + b * cosine;
 }
 
-uint cache_index(uint2 position, constant AttentionShape& shape) {
+uint cache_index(uint2 position, constant AttentionShape& shape, device const uint* pages) {
     const uint head = position.x / shape.head_width;
     const uint channel = position.x % shape.head_width;
-    const uint token = shape.cached_tokens + position.y;
+    const uint token = stored_row(pages, shape.cached_tokens + position.y);
     return (head * shape.capacity_tokens + token) * shape.head_width + channel;
 }
 
@@ -28,9 +28,10 @@ kernel void append_keys_and_values(device const float* k [[buffer(0)]],
                                    device float* cached_keys [[buffer(2)]],
                                    device stored* cached_values [[buffer(3)]],
                                    constant AttentionShape& shape [[buffer(4)]],
+                                   device const uint* pages [[buffer(6), function_constant(kPaged)]],
                                    uint2 position [[thread_position_in_grid]]) {
     const uint source = position.y * shape.kv_heads * shape.head_width + position.x;
-    const uint destination = cache_index(position, shape);
+    const uint destination = cache_index(position, shape, pages);
     cached_keys[destination] = k[source];
     cached_values[destination] = stored(v[source]);
 }
