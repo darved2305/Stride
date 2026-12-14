@@ -12,9 +12,8 @@ import numpy as np
 
 from bench.manifest import run_manifest
 from stride.config import ModelSpec, load_spec
-from stride.loading import load_weights
 from stride.manifest import WEIGHTS_NAME, verify_snapshot
-from stride.runtime import BACKENDS, Backend, open_backend
+from stride.runtime import BACKENDS, Backend, open_backend, read_weights
 from stride.settings import load_settings
 from stride.text import TextCodec, TextStream
 from tools.inspect_host import sysctl
@@ -88,7 +87,7 @@ def summarize_runs(input_tokens: int, runs: list[dict]) -> dict:
     return summary
 
 
-def measure_startup(directory: Path, spec: ModelSpec) -> dict:
+def measure_startup(directory: Path, spec: ModelSpec, backend_name: str) -> dict:
     samples = {"process_ns": [], "verify_ns": [], "tokenizer_ns": [], "load_ns": []}
     for _ in range(STARTUP_REPEATS):
         for name, operation in (
@@ -98,7 +97,10 @@ def measure_startup(directory: Path, spec: ModelSpec) -> dict:
             ),
             ("verify_ns", lambda: verify_snapshot(directory / "manifest.json")),
             ("tokenizer_ns", lambda: TextCodec(directory)),
-            ("load_ns", lambda: load_weights(directory / WEIGHTS_NAME, spec)),
+            (
+                "load_ns",
+                lambda: read_weights(backend_name, directory / WEIGHTS_NAME, spec),
+            ),
         ):
             started_ns = time.perf_counter_ns()
             operation()
@@ -128,8 +130,8 @@ def main() -> None:
     spec = load_spec(directory)
     codec = TextCodec(directory)
     manifest = run_manifest()
-    startup = measure_startup(directory, spec)
-    weights = load_weights(directory / WEIGHTS_NAME, spec)
+    startup = measure_startup(directory, spec, arguments.backend)
+    weights = read_weights(arguments.backend, directory / WEIGHTS_NAME, spec)
     backend = open_backend(arguments.backend, spec, weights, settings.gpu)
     del weights
     passage_ids = codec.encode(PROMPT)

@@ -90,12 +90,13 @@ def test_returned_logits_belong_to_the_caller(backend):
     "change",
     [
         lambda weight: weight.astype(np.float64),
+        lambda weight: (weight.view(np.uint32) >> 16).astype(np.uint16),
         lambda weight: np.asfortranarray(weight),
         lambda weight: weight[:, ::-1],
         lambda weight: weight[:-1],
         lambda weight: weight[None],
     ],
-    ids=["float64", "fortran_order", "negative_stride", "missing_row", "three_dimensions"],
+    ids=["float64", "bf16", "fortran_order", "negative_stride", "missing_row", "three_dimensions"],
 )
 def test_unsuitable_weight_is_rejected(toy_spec, toy_weights, change):
     layer = dataclasses.replace(

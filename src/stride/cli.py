@@ -8,9 +8,8 @@ from pathlib import Path
 
 from stride.config import load_spec
 from stride.generation import RequestError, generate, validate_request
-from stride.loading import load_weights
 from stride.manifest import WEIGHTS_NAME, verify_snapshot
-from stride.runtime import BACKENDS, BackendError, open_backend
+from stride.runtime import BACKENDS, BackendError, open_backend, read_weights
 from stride.sampling import SAMPLING_ORDER, SamplingError, SamplingSettings
 from stride.settings import SettingsError, load_settings
 from stride.text import TextCodec, TextError, TextStream
@@ -103,7 +102,7 @@ def run(arguments: argparse.Namespace) -> None:
     prompt_ids = codec.encode(read_prompt(arguments, codec, settings.max_prompt_bytes))
     validate_request(spec, prompt_ids, arguments.max_tokens, settings.max_sequence_tokens)
     text_stream = TextStream(codec, tuple(arguments.stop))
-    weights = load_weights(directory / WEIGHTS_NAME, spec)
+    weights = read_weights(arguments.backend, directory / WEIGHTS_NAME, spec)
     backend = open_backend(arguments.backend, spec, weights, settings.gpu)
     del weights
     ready = time.perf_counter()

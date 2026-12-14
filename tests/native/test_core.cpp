@@ -329,6 +329,22 @@ void test_concurrent_callers(std::mt19937& generator) {
 
 }
 
+void test_bf16_weights() {
+    const auto owner = std::make_shared<std::vector<std::uint16_t>>(
+        std::vector<std::uint16_t>{0x3F80, 0xC000, 0x0001, 0x8000, 0x7F80, 0x4049});
+    const std::span<const std::uint16_t> words(*owner);
+    const stride::WeightTensor weight(owner, words, 2, 3);
+    std::vector<float> row(3);
+    weight.copy_row(0, row);
+    check(row[0] == 1 && row[1] == -2 && row[2] > 0 && row[2] < 1e-38F);
+    weight.copy_row(1, row);
+    check(std::signbit(row[0]) && std::isinf(row[1]) && row[2] == 3.140625F);
+    check_throws<std::logic_error>([&] { weight.matrix(); });
+    check_throws<std::out_of_range>([&] { weight.copy_row(2, row); });
+    check_throws<std::out_of_range>([&] { weight.copy_row(0, std::span(row).first(2)); });
+    check_throws<std::invalid_argument>([&] { stride::WeightTensor(owner, words, 2, 2); });
+}
+
 int main() {
     std::mt19937 generator(20261213);
     test_views();
@@ -336,6 +352,7 @@ int main() {
     test_kernels_agree(generator);
     test_attention_tiles(generator);
     test_extreme_scores();
+    test_bf16_weights();
     test_model(generator);
     test_failed_step_is_not_committed(generator);
     test_concurrent_callers(generator);

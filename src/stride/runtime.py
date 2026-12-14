@@ -1,11 +1,12 @@
 import importlib
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Protocol
 
 import numpy as np
 
 from stride.config import ModelSpec
-from stride.loading import ModelWeights
+from stride.loading import ModelWeights, load_weights, map_bf16_weights
 from stride.reference import model as reference_model
 from stride.reference.kv import KeyValueCache
 from stride.settings import GpuSettings
@@ -112,3 +113,9 @@ def open_backend(
     if name in METAL_PRECISIONS:
         return MetalBackend(spec, weights, METAL_PRECISIONS[name], gpu or GpuSettings())
     raise BackendError(f"unknown backend {name!r}, choose from {', '.join(BACKENDS)}")
+
+
+def read_weights(name: str, path: Path, spec: ModelSpec) -> ModelWeights:
+    if name in METAL_PRECISIONS:
+        return map_bf16_weights(path, spec)
+    return load_weights(path, spec)

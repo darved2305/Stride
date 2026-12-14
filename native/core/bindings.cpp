@@ -17,6 +17,7 @@ namespace py = pybind11;
 namespace {
 
 using FloatArray = py::array_t<float, py::array::c_style>;
+using Bf16Array = py::array_t<std::uint16_t, py::array::c_style>;
 using IdArray = py::array_t<std::int64_t, py::array::c_style>;
 
 std::shared_ptr<const void> retain(const py::object& object) {
@@ -27,17 +28,26 @@ std::shared_ptr<const void> retain(const py::object& object) {
             }};
 }
 
-stride::WeightTensor bind_weight(const py::handle& value) {
-    if (!py::isinstance<FloatArray>(value)) {
-        throw py::type_error("weights must be C-contiguous float32 arrays");
-    }
-    const auto array = py::reinterpret_borrow<FloatArray>(value);
+template <typename Array>
+stride::WeightTensor bind_weight_array(const py::handle& value) {
+    const auto array = py::reinterpret_borrow<Array>(value);
     if (array.ndim() != 1 && array.ndim() != 2) {
         throw std::invalid_argument("weights must have one or two dimensions");
     }
     const std::size_t rows = array.ndim() == 2 ? static_cast<std::size_t>(array.shape(0)) : 1;
     const auto columns = static_cast<std::size_t>(array.shape(array.ndim() - 1));
-    return {retain(array), {array.data(), static_cast<std::size_t>(array.size())}, rows, columns};
+    const std::span values(array.data(), static_cast<std::size_t>(array.size()));
+    return {retain(array), values, rows, columns};
+}
+
+stride::WeightTensor bind_weight(const py::handle& value) {
+    if (py::isinstance<FloatArray>(value)) {
+        return bind_weight_array<FloatArray>(value);
+    }
+    if (py::isinstance<Bf16Array>(value)) {
+        return bind_weight_array<Bf16Array>(value);
+    }
+    throw py::type_error("weights must be C-contiguous float32 or BF16 word arrays");
 }
 
 stride::ModelWeights bind_weights(const py::object& weights) {

@@ -7,7 +7,14 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from stride import loading
-from stride.loading import CheckpointError, load_weights, read_header, widen_bf16
+from stride.loading import (
+    CheckpointError,
+    load_weights,
+    map_bf16_weights,
+    read_header,
+    widen_bf16,
+)
+from stride.runtime import BACKENDS, read_weights
 
 
 def encode_bf16(array):
@@ -49,6 +56,22 @@ def test_toy_checkpoint_round_trip(write_checkpoint, toy_spec, toy_tensors):
     assert weights.embedding.dtype == np.float32
     with pytest.raises(ValueError, match="read-only"):
         weights.embedding[0, 0] = 1
+
+
+def test_mapped_weights_hold_the_stored_words(write_checkpoint, toy_spec, toy_tensors):
+    weights = map_bf16_weights(write_checkpoint(toy_tensors), toy_spec)
+    name = "model.layers.1.self_attn.k_proj.weight"
+    np.testing.assert_array_equal(weights.layers[1].k_weight, encode_bf16(toy_tensors[name]))
+    with pytest.raises(ValueError, match="read-only"):
+        weights.embedding[0, 0] = 1
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_only_metal_backends_skip_widening(write_checkpoint, toy_spec, toy_tensors, name):
+    weights = read_weights(name, write_checkpoint(toy_tensors), toy_spec)
+    expected = np.uint16 if name.startswith("metal") else np.float32
+    assert weights.embedding.dtype == expected
+    assert weights.layers[0].down_weight.dtype == expected
 
 
 def test_header_matches_an_independent_reader(write_checkpoint, toy_tensors):

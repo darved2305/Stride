@@ -498,70 +498,81 @@ id<MTLBuffer> Model::State::allocate(std::size_t bytes) const {
 
 namespace {
 
-std::pair<std::size_t, std::size_t> stacked_extent(std::initializer_list<WeightTensor> stacked) {
-    std::size_t rows = 0;
-    const std::size_t columns = stacked.begin()->matrix().extent(1);
-    for (const WeightTensor& weight : stacked) {
-        if (weight.matrix().extent(1) != columns) {
-            throw std::invalid_argument("stacked weights need the same number of columns");
+class StackedWeights {
+public:
+    StackedWeights(std::initializer_list<WeightTensor> parts)
+        : parts_(parts), columns_(parts.begin()->columns()) {
+        for (const WeightTensor& part : parts_) {
+            if (part.columns() != columns_) {
+                throw std::invalid_argument("stacked weights need the same number of columns");
+            }
+            rows_ += part.rows();
         }
-        rows += weight.matrix().extent(0);
     }
-    return {rows, columns};
-}
 
-const float* stacked_row(std::initializer_list<WeightTensor> stacked, std::size_t row) {
-    for (const WeightTensor& weight : stacked) {
-        const ConstMatrix source = weight.matrix();
-        if (row < source.extent(0)) {
-            return source.row(row);
+    std::size_t rows() const { return rows_; }
+    std::size_t columns() const { return columns_; }
+
+    template <typename Use>
+    void for_each_row(Use use) const {
+        std::vector<float> values(columns_);
+        std::size_t first = 0;
+        for (const WeightTensor& part : parts_) {
+            for (std::size_t row = 0; row < part.rows(); ++row) {
+                part.copy_row(row, values);
+                use(first + row, std::span<const float>(values));
+            }
+            first += part.rows();
         }
-        row -= source.extent(0);
     }
-    throw std::out_of_range("stacked row is out of range");
-}
+
+private:
+    std::initializer_list<WeightTensor> parts_;
+    std::size_t rows_ = 0;
+    std::size_t columns_;
+};
 
 }
 
-Tensor Model::State::upload(std::initializer_list<WeightTensor> stacked) const {
-    const auto [rows, columns] = stacked_extent(stacked);
+Tensor Model::State::upload(std::initializer_list<WeightTensor> parts) const {
+    const StackedWeights stacked(parts);
+    const std::size_t rows = stacked.rows();
+    const std::size_t columns = stacked.columns();
     const std::size_t elements = checked_product(rows, columns);
     const Tensor tensor{allocate(checked_product(elements, stored_element_bytes)), 0, rows, columns};
-    std::size_t first = 0;
-    for (const WeightTensor& weight : stacked) {
-        const ConstMatrix source = weight.matrix();
-        const std::size_t count = source.extent(0) * source.extent(1);
+    void* contents = tensor.buffer.contents;
+    stacked.for_each_row([&](std::size_t row, std::span<const float> values) {
         if (stored_element_bytes == sizeof(float)) {
-            std::copy_n(source.data(), count, static_cast<float*>(tensor.buffer.contents) + first);
-        } else {
-            auto* destination = static_cast<_Float16*>(tensor.buffer.contents) + first;
-            bool finite = true;
-            for (std::size_t index = 0; index < count; ++index) {
-                destination[index] = static_cast<_Float16>(source.data()[index]);
-                finite &= std::isfinite(static_cast<float>(destination[index]));
-            }
-            if (!finite) {
-                throw std::invalid_argument("a weight is too large for 16-bit storage");
-            }
+            std::ranges::copy(values, static_cast<float*>(contents) + row * columns);
+            return;
         }
-        first += count;
-    }
+        auto* destination = static_cast<_Float16*>(contents) + row * columns;
+        bool finite = true;
+        for (std::size_t column = 0; column < columns; ++column) {
+            destination[column] = static_cast<_Float16>(values[column]);
+            finite &= std::isfinite(static_cast<float>(destination[column]));
+        }
+        if (!finite) {
+            throw std::invalid_argument("a weight is too large for 16-bit storage");
+        }
+    });
     return tensor;
 }
 
-Tensor Model::State::upload_matrix(std::initializer_list<WeightTensor> stacked) const {
+Tensor Model::State::upload_matrix(std::initializer_list<WeightTensor> parts) const {
     if (precision != Precision::int8) {
-        return upload(stacked);
+        return upload(parts);
     }
-    const auto [rows, columns] = stacked_extent(stacked);
+    const StackedWeights stacked(parts);
+    const std::size_t rows = stacked.rows();
+    const std::size_t columns = stacked.columns();
     const std::size_t group = tuning.quantized_group;
     const std::size_t groups = (columns + group - 1) / group;
     const Tensor tensor{allocate(checked_product(rows, columns)), 0, rows, columns,
                         allocate(checked_product(rows * groups, sizeof(_Float16)))};
     auto* codes = static_cast<std::int8_t*>(tensor.buffer.contents);
     auto* scales = static_cast<_Float16*>(tensor.scales.contents);
-    for (std::size_t row = 0; row < rows; ++row) {
-        const float* values = stacked_row(stacked, row);
+    stacked.for_each_row([&](std::size_t row, std::span<const float> values) {
         for (std::size_t index = 0; index < groups; ++index) {
             const std::size_t start = index * group;
             const std::size_t end = std::min(start + group, columns);
@@ -586,7 +597,7 @@ Tensor Model::State::upload_matrix(std::initializer_list<WeightTensor> stacked) 
                     static_cast<std::int8_t>(std::clamp(code, -kLargestInt8, kLargestInt8));
             }
         }
-    }
+    });
     return tensor;
 }
 

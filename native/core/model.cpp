@@ -115,6 +115,9 @@ Model::Model(const ModelShape& shape, ModelWeights weights, cpu::Kernels kernels
     : shape_(shape), weights_(std::move(weights)), kernels_(kernels) {
     shape_.validate();
     weights_.validate(shape_);
+    if (!weights_.is_float32()) {
+        throw std::invalid_argument("the CPU model needs float32 weights");
+    }
     if (kernels == cpu::Kernels::accelerate && !cpu::accelerate_available()) {
         throw std::invalid_argument("this build does not include Accelerate");
     }

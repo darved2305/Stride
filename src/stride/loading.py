@@ -203,13 +203,20 @@ def assemble_weights(spec: ModelSpec, tensors: dict[str, np.ndarray]) -> ModelWe
     )
 
 
-def load_weights(path: Path, spec: ModelSpec) -> ModelWeights:
+def map_tensors(path: Path, spec: ModelSpec) -> dict[str, np.ndarray]:
     descriptors, data_start = read_header(path)
     check_inventory(descriptors, spec)
     with path.open("rb") as file:
         mapped = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
-    tensors = {
-        name: widen_bf16(map_tensor(mapped, descriptor, data_start))
-        for name, descriptor in descriptors.items()
+    return {
+        name: map_tensor(mapped, descriptor, data_start) for name, descriptor in descriptors.items()
     }
+
+
+def map_bf16_weights(path: Path, spec: ModelSpec) -> ModelWeights:
+    return assemble_weights(spec, map_tensors(path, spec))
+
+
+def load_weights(path: Path, spec: ModelSpec) -> ModelWeights:
+    tensors = {name: widen_bf16(encoded) for name, encoded in map_tensors(path, spec).items()}
     return assemble_weights(spec, tensors)

@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from stride.config import ModelSpec, load_spec
-from stride.loading import ModelWeights, load_weights
+from stride.loading import ModelWeights, map_bf16_weights
 from stride.manifest import WEIGHTS_NAME, verify_snapshot
 from stride.runtime import open_backend
 from stride.settings import GpuSettings, RuntimeSettings, save_settings
@@ -70,7 +70,7 @@ def main() -> None:
         parser.error(f"{arguments.out} already exists")
     directory = verify_snapshot(arguments.manifest)
     spec = load_spec(directory)
-    weights = load_weights(directory / WEIGHTS_NAME, spec)
+    weights = map_bf16_weights(directory / WEIGHTS_NAME, spec)
     prompt_ids = np.random.default_rng(0).integers(0, spec.vocabulary_rows, arguments.prompt_tokens)
     settings = GpuSettings()
     for field, candidates, phase in (

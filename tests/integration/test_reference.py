@@ -11,7 +11,7 @@ from stride.loading import load_weights
 from stride.manifest import WEIGHTS_NAME
 from stride.reference.kv import KeyValueCache
 from stride.reference.model import forward
-from stride.runtime import open_backend
+from stride.runtime import open_backend, read_weights
 from stride.sampling import SamplingSettings
 from stride.text import TextCodec, TextStream
 
@@ -40,6 +40,15 @@ def assert_logits_match(actual, expected, label):
 @pytest.fixture(scope="module")
 def spec(snapshot_directory):
     return load_spec(snapshot_directory)
+
+
+@pytest.fixture
+def backend(request, snapshot_directory, spec):
+    if request.param.startswith("metal") and not hasattr(_native, "MetalModel"):
+        pytest.skip("this build does not include Metal")
+    return open_backend(
+        request.param, spec, read_weights(request.param, snapshot_directory / WEIGHTS_NAME, spec)
+    )
 
 
 @pytest.fixture(scope="module")
@@ -144,8 +153,8 @@ def test_teacher_forced_logits_match_the_oracle(spec, weights, cases, use_cache)
             pending = [token] if use_cache else history
 
 
-def test_native_logits_match_the_oracle(spec, weights, cases):
-    backend = open_backend("cpu", spec, weights)
+@pytest.mark.parametrize("backend", ["cpu"], indirect=True)
+def test_native_logits_match_the_oracle(backend, cases):
     for name, case in cases.items():
         cache = backend.create_cache(len(case["ids"]) + len(case["generated_ids"]))
         pending = case["ids"]
@@ -156,12 +165,11 @@ def test_native_logits_match_the_oracle(spec, weights, cases):
 
 
 @pytest.mark.parametrize(
-    ("backend_name", "max_normalized_rms"), [("metal-fp32", 2e-4), ("metal", 0.01)]
+    ("backend", "max_normalized_rms"),
+    [("metal-fp32", 2e-4), ("metal", 0.01)],
+    indirect=["backend"],
 )
-def test_metal_logits_match_the_oracle(spec, weights, cases, backend_name, max_normalized_rms):
-    if not hasattr(_native, "MetalModel"):
-        pytest.skip("this build does not include Metal")
-    backend = open_backend(backend_name, spec, weights)
+def test_metal_logits_match_the_oracle(backend, cases, max_normalized_rms):
     for name, case in cases.items():
         cache = backend.create_cache(len(case["ids"]) + len(case["generated_ids"]))
         pending = case["ids"]
@@ -175,10 +183,8 @@ def test_metal_logits_match_the_oracle(spec, weights, cases, backend_name, max_n
             pending = [token]
 
 
-def test_int8_choices_agree_with_the_oracle(spec, weights, cases):
-    if not hasattr(_native, "MetalModel"):
-        pytest.skip("this build does not include Metal")
-    backend = open_backend("metal-int8", spec, weights)
+@pytest.mark.parametrize("backend", ["metal-int8"], indirect=True)
+def test_int8_choices_agree_with_the_oracle(backend, cases):
     agreed = total = 0
     for name, case in cases.items():
         history = np.concatenate((case["ids"], case["generated_ids"][:-1]))
@@ -190,11 +196,8 @@ def test_int8_choices_agree_with_the_oracle(spec, weights, cases):
     assert agreed / total >= 0.95
 
 
-@pytest.mark.parametrize("backend_name", ["cpu", "metal-fp32", "numpy"])
-def test_generation_matches_the_oracle(spec, weights, codec, cases, backend_name):
-    if backend_name.startswith("metal") and not hasattr(_native, "MetalModel"):
-        pytest.skip("this build does not include Metal")
-    backend = open_backend(backend_name, spec, weights)
+@pytest.mark.parametrize("backend", ["cpu", "metal-fp32", "numpy"], indirect=True)
+def test_generation_matches_the_oracle(spec, backend, codec, cases):
     for name, case in cases.items():
         events = list(
             generate(

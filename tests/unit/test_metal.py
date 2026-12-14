@@ -8,7 +8,7 @@ import pytest
 
 from stride import _native
 from stride.config import ModelSpec
-from stride.loading import assemble_weights, expected_shapes
+from stride.loading import assemble_weights, expected_shapes, widen_bf16
 from stride.runtime import BackendError, open_backend
 from stride.settings import GpuSettings
 
@@ -356,3 +356,68 @@ def test_fused_prompt_attention_is_selected_for_a_qwen_shaped_model():
     assert not open_backend(
         "metal-fp32", spec, random_model(spec), oversized
     ).model.fused_prompt_attention
+
+
+def bf16_words(weights):
+    def encode(array):
+        return (array.view(np.uint32) >> 16).astype(np.uint16)
+
+    layers = tuple(
+        dataclasses.replace(
+            layer,
+            **{
+                field.name: encode(getattr(layer, field.name))
+                for field in dataclasses.fields(layer)
+            },
+        )
+        for layer in weights.layers
+    )
+    return dataclasses.replace(
+        weights,
+        embedding=encode(weights.embedding),
+        layers=layers,
+        final_norm=encode(weights.final_norm),
+    )
+
+
+def widened(words):
+    return dataclasses.replace(
+        words,
+        embedding=widen_bf16(words.embedding),
+        layers=tuple(
+            dataclasses.replace(
+                layer,
+                **{
+                    field.name: widen_bf16(getattr(layer, field.name))
+                    for field in dataclasses.fields(layer)
+                },
+            )
+            for layer in words.layers
+        ),
+        final_norm=widen_bf16(words.final_norm),
+    )
+
+
+def test_bf16_words_give_the_same_logits_as_widened_weights(precision, toy_spec, toy_weights):
+    words = bf16_words(toy_weights)
+    direct = open_backend(precision, toy_spec, words)
+    expected = open_backend(precision, toy_spec, widened(words))
+    np.testing.assert_array_equal(
+        direct.score(IDS, direct.create_cache(len(IDS)), len(IDS)),
+        expected.score(IDS, expected.create_cache(len(IDS)), len(IDS)),
+    )
+
+
+@pytest.mark.parametrize("word", [0x7F80, 0x7FC0, 0xFF80], ids=["infinity", "nan", "-infinity"])
+@pytest.mark.parametrize("name", ["metal", "metal-int8"])
+def test_nonfinite_bf16_weight_is_rejected(toy_spec, toy_weights, name, word):
+    words = bf16_words(toy_weights)
+    words.embedding[-1, -1] = word
+    with pytest.raises(ValueError, match="weight is"):
+        open_backend(name, toy_spec, words)
+
+
+def test_float16_weights_are_rejected(toy_spec, toy_weights):
+    final_norm = toy_weights.final_norm.astype(np.float16)
+    with pytest.raises(TypeError, match="BF16"):
+        open_backend("metal", toy_spec, dataclasses.replace(toy_weights, final_norm=final_norm))

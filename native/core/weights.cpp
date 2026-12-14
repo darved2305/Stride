@@ -1,6 +1,9 @@
 #include "stride/weights.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <cmath>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -11,7 +14,7 @@ namespace {
 
 void require_shape(const WeightTensor& tensor, std::size_t rows, std::size_t columns,
                    const std::string& name) {
-    if (tensor.matrix().extent(0) != rows || tensor.matrix().extent(1) != columns) {
+    if (tensor.rows() != rows || tensor.columns() != columns) {
         throw std::invalid_argument(name + " has the wrong shape");
     }
 }
@@ -36,10 +39,55 @@ void ModelShape::validate() const {
 
 WeightTensor::WeightTensor(std::shared_ptr<const void> owner, std::span<const float> values,
                            std::size_t rows, std::size_t columns)
-    : owner_(std::move(owner)), matrix_(values, {rows, columns}) {
-    if (values.size() != checked_product(rows, columns)) {
+    : owner_(std::move(owner)), values_(values), rows_(rows), columns_(columns) {
+    check_element_count(values.size());
+}
+
+WeightTensor::WeightTensor(std::shared_ptr<const void> owner,
+                           std::span<const std::uint16_t> bf16_words, std::size_t rows,
+                           std::size_t columns)
+    : owner_(std::move(owner)), bf16_words_(bf16_words), rows_(rows), columns_(columns) {
+    check_element_count(bf16_words.size());
+}
+
+void WeightTensor::check_element_count(std::size_t elements) const {
+    if (elements != checked_product(rows_, columns_)) {
         throw std::invalid_argument("weight element count does not match its shape");
     }
+}
+
+ConstMatrix WeightTensor::matrix() const {
+    if (!is_float32()) {
+        throw std::logic_error("BF16 weights have no float32 view");
+    }
+    return {values_, {rows_, columns_}};
+}
+
+void WeightTensor::copy_row(std::size_t row, std::span<float> destination) const {
+    if (row >= rows_ || destination.size() != columns_) {
+        throw std::out_of_range("weight row does not match its destination");
+    }
+    if (is_float32()) {
+        std::ranges::copy(values_.subspan(row * columns_, columns_), destination.begin());
+        return;
+    }
+    std::ranges::transform(bf16_words_.subspan(row * columns_, columns_), destination.begin(),
+                           [](std::uint16_t word) {
+                               return std::bit_cast<float>(static_cast<std::uint32_t>(word) << 16);
+                           });
+}
+
+bool ModelWeights::is_float32() const {
+    return embedding.is_float32() && final_norm.is_float32() &&
+           std::ranges::all_of(layers, [](const LayerWeights& layer) {
+               return std::ranges::all_of(
+                   std::initializer_list<const WeightTensor*>{
+                       &layer.input_norm, &layer.q_weight, &layer.q_bias, &layer.k_weight,
+                       &layer.k_bias, &layer.v_weight, &layer.v_bias, &layer.o_weight,
+                       &layer.post_attention_norm, &layer.gate_weight, &layer.up_weight,
+                       &layer.down_weight},
+                   [](const WeightTensor* weight) { return weight->is_float32(); });
+           });
 }
 
 void ModelWeights::validate(const ModelShape& shape) const {
