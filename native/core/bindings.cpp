@@ -165,7 +165,8 @@ void bind_metal(py::module_& module) {
         .def_readonly("recommended_working_set_bytes", &DeviceInfo::recommended_working_set_bytes)
         .def_readonly("allocated_bytes", &DeviceInfo::allocated_bytes)
         .def_readonly("execution_width", &DeviceInfo::execution_width)
-        .def_readonly("max_threads_per_threadgroup", &DeviceInfo::max_threads_per_threadgroup);
+        .def_readonly("max_threads_per_threadgroup", &DeviceInfo::max_threads_per_threadgroup)
+        .def_readonly("matrix_accelerators", &DeviceInfo::matrix_accelerators);
 
     py::class_<StepTiming>(module, "MetalStepTiming")
         .def_readonly("encode_seconds", &StepTiming::encode_seconds)
@@ -199,7 +200,8 @@ void bind_metal(py::module_& module) {
                      count("prompt_rows_per_submission"), count("attention_score_bytes"),
                      count("decode_threads_per_head"), count("quantized_group"), count("direct_rows"), count("prompt_attention_rows"),
                      count("prompt_attention_keys"),
-                     tuning.attr("working_set_fraction").cast<double>()};
+                     tuning.attr("working_set_fraction").cast<double>(),
+                     tuning.attr("matrix_accelerators").cast<bool>()};
                  const py::gil_scoped_release release;
                  return std::make_unique<Model>(
                      shape, bound, parse_precision(precision),
@@ -215,7 +217,9 @@ void bind_metal(py::module_& module) {
         .def("device_info", &Model::device_info)
         .def_property_readonly("last_step", &Model::last_step)
         .def_property("profiling", &Model::profiling, &Model::set_profiling)
-        .def_property_readonly("fused_prompt_attention", &Model::fused_prompt_attention);
+        .def_property_readonly("fused_prompt_attention", &Model::fused_prompt_attention)
+        .def_property_readonly("accelerated_prompt_attention",
+                               &Model::accelerated_prompt_attention);
 }
 #endif
 

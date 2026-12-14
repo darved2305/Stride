@@ -280,6 +280,7 @@ def test_fused_prompt_attention_matches_the_reference(
         direct_rows=4,
         prompt_attention_rows=block_rows,
         prompt_attention_keys=block_keys,
+        matrix_accelerators=False,
     )
     backend = open_backend("metal-fp32", spec, weights, settings)
     reference = open_backend("numpy", spec, weights)
@@ -290,6 +291,53 @@ def test_fused_prompt_attention_matches_the_reference(
         expected = reference.score(part, reference_cache, len(part))
         error = np.sqrt(np.mean((actual - expected) ** 2) / np.mean(expected**2))
         assert error <= MAX_FP32_NORMALIZED_RMS
+
+
+@pytest.mark.parametrize(
+    ("query_heads", "kv_heads", "width"), [(14, 2, 64), (3, 3, 32), (4, 1, 96)]
+)
+@pytest.mark.parametrize("chunks", [(15, 1, 16, 17), (31, 32, 33), (5, 145, 1, 109), (260,)])
+def test_accelerated_attention_matches_the_reference(
+    precision, query_heads, kv_heads, width, chunks
+):
+    spec = ModelSpec(
+        layers=2,
+        channels=query_heads * width,
+        intermediate_channels=40,
+        query_heads=query_heads,
+        kv_heads=kv_heads,
+        vocabulary_rows=50,
+        max_positions=300,
+        norm_epsilon=1e-6,
+        rope_base=10000.0,
+        stop_ids=(),
+    )
+    weights = random_model(spec)
+    settings = GpuSettings(prompt_rows_per_submission=97, direct_rows=1)
+    backend = open_backend(precision, spec, weights, settings)
+    portable = open_backend(
+        precision, spec, weights, dataclasses.replace(settings, matrix_accelerators=False)
+    )
+    if not backend.model.device_info().matrix_accelerators:
+        pytest.skip("this GPU has no matrix accelerators")
+    assert backend.model.accelerated_prompt_attention
+    assert not portable.model.accelerated_prompt_attention
+    reference = open_backend("numpy", spec, weights)
+    ids = np.random.default_rng(width).integers(0, 50, sum(chunks))
+    engines = (backend, portable, reference)
+    caches = [engine.create_cache(len(ids)) for engine in engines]
+    start = 0
+    for count in chunks:
+        part = ids[start : start + count]
+        start += count
+        actual, baseline, expected = (
+            engine.score(part, cache, count) for engine, cache in zip(engines, caches, strict=True)
+        )
+        error, baseline_error = (
+            np.sqrt(np.mean((logits - expected) ** 2) / np.mean(expected**2))
+            for logits in (actual, baseline)
+        )
+        assert error <= 1.25 * baseline_error + 1e-6
 
 
 def test_step_timing_describes_the_last_forward(toy_spec, toy_weights):
@@ -352,7 +400,7 @@ def test_fused_prompt_attention_is_selected_for_a_qwen_shaped_model():
     )
     backend = open_backend("metal-fp32", spec, random_model(spec))
     assert backend.model.fused_prompt_attention
-    oversized = GpuSettings(prompt_attention_rows=8, prompt_attention_keys=1 << 12)
+    oversized = GpuSettings(prompt_attention_keys=1 << 12, matrix_accelerators=False)
     assert not open_backend(
         "metal-fp32", spec, random_model(spec), oversized
     ).model.fused_prompt_attention

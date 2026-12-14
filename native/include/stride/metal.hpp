@@ -25,6 +25,7 @@ struct Tuning {
     std::size_t prompt_attention_rows;
     std::size_t prompt_attention_keys;
     double working_set_fraction;
+    bool matrix_accelerators;
 };
 
 struct DeviceInfo {
@@ -33,6 +34,7 @@ struct DeviceInfo {
     std::size_t allocated_bytes;
     std::size_t execution_width;
     std::size_t max_threads_per_threadgroup;
+    bool matrix_accelerators;
 };
 
 struct StepTiming {
@@ -82,6 +84,7 @@ public:
     StepTiming last_step() const;
     bool profiling() const;
     bool fused_prompt_attention() const;
+    bool accelerated_prompt_attention() const;
     void set_profiling(bool enabled);
 
 private:

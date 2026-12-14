@@ -25,6 +25,7 @@ class GpuSettings:
     prompt_attention_rows: int = 8
     prompt_attention_keys: int = 32
     working_set_fraction: float = 0.75
+    matrix_accelerators: bool = True
 
     def __post_init__(self):
         require_positive_integers(
@@ -47,6 +48,8 @@ class GpuSettings:
         fraction = self.working_set_fraction
         if type(fraction) not in (int, float) or not 0 < fraction <= 1:
             raise SettingsError("working_set_fraction must be greater than 0 and at most 1")
+        if type(self.matrix_accelerators) is not bool:
+            raise SettingsError("matrix_accelerators must be true or false")
 
 
 @dataclass(frozen=True)

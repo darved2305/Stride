@@ -4,4 +4,7 @@ namespace stride::metal {
 
 inline constexpr const char* kShaderSource = R"METAL(@STRIDE_SHADER_SOURCE@)METAL";
 
+inline constexpr const char* kAcceleratedShaderSource =
+    R"METAL(@STRIDE_ACCELERATED_SOURCE@)METAL";
+
 }

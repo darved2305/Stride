@@ -273,7 +273,7 @@ def test_ranked_sampling_matches_a_full_sort(vocabulary):
             )
 
 
-def adversarial_layouts():
+def tricky_layouts():
     size = 151936
     ramp = np.arange(size, dtype=np.float32)
     strided = np.zeros(size, np.float32)
@@ -295,10 +295,10 @@ def adversarial_layouts():
     }
 
 
-@pytest.mark.parametrize("layout", sorted(adversarial_layouts()))
+@pytest.mark.parametrize("layout", sorted(tricky_layouts()))
 @pytest.mark.parametrize("count", [1, 2, 20, 64, 512, 4096, 151935, 151936, 200000])
-def test_ranking_matches_a_stable_sort_on_adversarial_layouts(layout, count):
-    logits = adversarial_layouts()[layout]
+def test_ranking_matches_a_stable_sort(layout, count):
+    logits = tricky_layouts()[layout]
     expected = np.argsort(-logits, kind="stable")[:count]
     np.testing.assert_array_equal(ranked_ids(logits, count), expected)
 

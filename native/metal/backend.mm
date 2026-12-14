@@ -24,6 +24,10 @@ constexpr std::size_t kMemoryAlignment = 16;
 constexpr std::size_t kMatrixSide = 8;
 constexpr std::size_t kMatrixLanes = 32;
 constexpr std::size_t kTilePaddingVectors = 1;
+constexpr std::size_t kAcceleratedTileSide = 16;
+constexpr std::size_t kAcceleratedKeyStep = 2 * kAcceleratedTileSide;
+constexpr double kExactProductTolerance = 1e-6;
+constexpr double kRelaxedProductTolerance = 1e-3;
 constexpr std::size_t kMaxRowsPerKernel = 8;
 constexpr float kLargestInt8 = 127;
 constexpr std::uint32_t kEveryLayerFinite = std::numeric_limits<std::uint32_t>::max();
@@ -116,6 +120,96 @@ bool matrix_layout_matches(id<MTLCommandQueue> queue, id<MTLComputePipelineState
     return true;
 }
 
+bool has_matrix_accelerators(id<MTLDevice> device) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        return [device supportsFamily:MTLGPUFamilyApple10];
+    }
+#endif
+    return false;
+}
+
+bool accelerated_multiply_matches(id<MTLCommandQueue> queue, id<MTLComputePipelineState> check,
+                                  double value_tolerance) {
+    constexpr std::size_t side = kAcceleratedTileSide;
+    constexpr std::size_t step = kAcceleratedKeyStep;
+    const auto value = [](std::size_t index, std::size_t salt) {
+        return static_cast<float>(static_cast<double>((index * salt) % 13) - 6.0 +
+                                  std::ldexp(static_cast<double>((index + salt) % 5), -13));
+    };
+    std::vector<float> left(side * side);
+    std::vector<float> right(step * side);
+    std::vector<float> values(step * step);
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        left[index] = value(index, 7);
+    }
+    for (std::size_t index = 0; index < right.size(); ++index) {
+        right[index] = value(index, 11);
+    }
+    for (std::size_t index = 0; index < values.size(); ++index) {
+        values[index] = value(index, 5);
+    }
+    const id<MTLDevice> device = queue.device;
+    const auto upload = [&](const std::vector<float>& data) {
+        return [device newBufferWithBytes:data.data()
+                                   length:data.size() * sizeof(float)
+                                  options:MTLResourceStorageModeShared];
+    };
+    const id<MTLBuffer> results = [device newBufferWithLength:(step + 2) * side * sizeof(float)
+                                                      options:MTLResourceStorageModeShared];
+    const id<MTLCommandBuffer> commands = [queue commandBuffer];
+    const id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:check];
+    [encoder setBuffer:upload(left) offset:0 atIndex:0];
+    [encoder setBuffer:upload(right) offset:0 atIndex:1];
+    [encoder setBuffer:upload(values) offset:0 atIndex:2];
+    [encoder setBuffer:results offset:0 atIndex:3];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(check.threadExecutionWidth, 1, 1)];
+    [encoder endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted) {
+        return false;
+    }
+    const auto* actual = static_cast<const float*>(results.contents);
+    for (std::size_t row = 0; row < side; ++row) {
+        std::vector<double> scores(step);
+        double largest = -std::numeric_limits<double>::infinity();
+        for (std::size_t key = 0; key < step; ++key) {
+            for (std::size_t inner = 0; inner < side; ++inner) {
+                scores[key] += static_cast<double>(left[row * side + inner]) * right[key * side + inner];
+            }
+            largest = std::max(largest, scores[key]);
+        }
+        double total = 0;
+        double total_magnitude = 0;
+        for (const double score : scores) {
+            total += score;
+            total_magnitude += std::fabs(score);
+        }
+        if (!(std::fabs(actual[side * step + row] - largest) <=
+              kExactProductTolerance * (std::fabs(largest) + 1)) ||
+            !(std::fabs(actual[side * (step + 1) + row] - total) <=
+              kExactProductTolerance * (total_magnitude + 1))) {
+            return false;
+        }
+        for (std::size_t column = 0; column < step; ++column) {
+            double expected = 0;
+            double magnitude = 0;
+            for (std::size_t key = 0; key < step; ++key) {
+                expected += scores[key] * values[key * step + column];
+                magnitude += std::fabs(scores[key] * values[key * step + column]);
+            }
+            if (!(std::fabs(actual[row * step + column] - expected) <=
+                  value_tolerance * (magnitude + 1))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 std::string describe(NSError* error) {
     return error == nil ? "unknown error" : error.localizedDescription.UTF8String;
 }
@@ -160,6 +254,7 @@ struct Model::State {
     Tensor upload(std::initializer_list<WeightTensor> stacked) const;
     Tensor upload_matrix(std::initializer_list<WeightTensor> stacked) const;
     id<MTLComputePipelineState> pipeline(NSString* name, std::uint32_t scored_rows = 1) const;
+    void prepare_accelerated_attention(MTLCompileOptions* options);
     void prepare(std::size_t rows, std::size_t visible_tokens);
     void prepare_inputs(std::size_t rows);
     Tensor slot(std::size_t index, std::size_t rows, std::size_t columns) const;
@@ -188,6 +283,8 @@ struct Model::State {
     id<MTLComputePipelineState> attend_prompt;
     std::size_t prompt_attention_bytes = 0;
     bool fused_prompt_attention = false;
+    id<MTLComputePipelineState> attend_prompt_accelerated = nil;
+    bool accelerated_prompt_attention = false;
     id<MTLComputePipelineState> split_queries;
     id<MTLComputePipelineState> causal_weights;
     id<MTLComputePipelineState> join_heads;
@@ -454,6 +551,8 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
                              prompt_attention_bytes <= device.maxThreadgroupMemoryLength &&
                              simdgroups * lanes <= attend_prompt.maxTotalThreadsPerThreadgroup &&
                              matrix_layout_matches(queue, pipeline(@"probe_matrix_layout"));
+    prepare_accelerated_attention(options);
+    fused_prompt_attention = fused_prompt_attention || accelerated_prompt_attention;
     split_queries = pipeline(@"split_queries");
     causal_weights = pipeline(@"causal_weights");
     join_heads = pipeline(@"join_heads");
@@ -601,6 +700,46 @@ Tensor Model::State::upload_matrix(std::initializer_list<WeightTensor> parts) co
     return tensor;
 }
 
+void Model::State::prepare_accelerated_attention(MTLCompileOptions* options) {
+    const std::size_t width = shape.head_width();
+    if (!tuning.matrix_accelerators || !has_matrix_accelerators(device) ||
+        width % kAcceleratedKeyStep != 0) {
+        return;
+    }
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        MTLCompileOptions* accelerated_options = [options copy];
+        accelerated_options.languageVersion = MTLLanguageVersion4_0;
+        NSError* error = nil;
+        const id<MTLLibrary> accelerated =
+            [device newLibraryWithSource:@(kAcceleratedShaderSource)
+                                 options:accelerated_options
+                                   error:&error];
+        if (accelerated == nil) {
+            return;
+        }
+        const auto build = [&](NSString* name) {
+            return [device newComputePipelineStateWithFunction:[accelerated newFunctionWithName:name]
+                                                         error:&error];
+        };
+        const id<MTLComputePipelineState> kernel = build(@"attend_prompt_accelerated");
+        const id<MTLComputePipelineState> check = build(@"check_accelerated_multiply");
+        if (kernel == nil || check == nil) {
+            return;
+        }
+        const double value_tolerance = precision == Precision::float32 ? kExactProductTolerance
+                                                                       : kRelaxedProductTolerance;
+        if (kernel.threadExecutionWidth != kMatrixLanes ||
+            check.threadExecutionWidth != kMatrixLanes ||
+            !accelerated_multiply_matches(queue, check, value_tolerance)) {
+            return;
+        }
+        attend_prompt_accelerated = kernel;
+        accelerated_prompt_attention = true;
+    }
+#endif
+}
+
 id<MTLComputePipelineState> Model::State::pipeline(NSString* name,
                                                     std::uint32_t scored_rows) const {
     NSError* error = nil;
@@ -697,6 +836,10 @@ bool Model::fused_prompt_attention() const {
     return state_->fused_prompt_attention;
 }
 
+bool Model::accelerated_prompt_attention() const {
+    return state_->accelerated_prompt_attention;
+}
+
 bool Model::profiling() const {
     const std::scoped_lock lock(state_->in_use);
     return state_->profiling;
@@ -710,7 +853,8 @@ void Model::set_profiling(bool enabled) {
 DeviceInfo Model::device_info() const {
     return {state_->device.name.UTF8String, state_->device.recommendedMaxWorkingSetSize,
             state_->device.currentAllocatedSize, state_->attend_rows.threadExecutionWidth,
-            state_->attend_rows.maxTotalThreadsPerThreadgroup};
+            state_->attend_rows.maxTotalThreadsPerThreadgroup,
+            has_matrix_accelerators(state_->device)};
 }
 
 namespace {
@@ -881,10 +1025,18 @@ template <typename State>
 void encode_prompt_attention(const State& state, Submission& submission, const Tensor& q,
                              const Tensor& keys, const Tensor& values, const Tensor& attended,
                              const AttentionShape& shape) {
-    const id<MTLComputeCommandEncoder> encoder = submission.compute(state.attend_prompt);
+    const bool accelerated = state.accelerated_prompt_attention;
+    const id<MTLComputeCommandEncoder> encoder =
+        submission.compute(accelerated ? state.attend_prompt_accelerated : state.attend_prompt);
     bind(encoder, {q, keys, values, attended});
     bind_value(encoder, shape, 4);
     bind_value(encoder, narrow(q.rows), 5);
+    if (accelerated) {
+        const std::size_t blocks = (q.rows + kAcceleratedTileSide - 1) / kAcceleratedTileSide;
+        [encoder dispatchThreadgroups:MTLSizeMake(blocks, shape.query_heads, 1)
+                threadsPerThreadgroup:MTLSizeMake(kMatrixLanes, 1, 1)];
+        return;
+    }
     [encoder setThreadgroupMemoryLength:state.prompt_attention_bytes atIndex:0];
     const std::size_t block_rows = state.tuning.prompt_attention_rows;
     const std::size_t threads = shape.query_heads / shape.kv_heads * block_rows / kMatrixSide *
