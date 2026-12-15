@@ -21,6 +21,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from stride.config import load_spec
 from stride.engine import Engine, EngineStoppedError, Output, Ticket
 from stride.generation import RequestError
+from stride.keys import add_key, digest, load_keys
 from stride.manifest import WEIGHTS_NAME, verify_snapshot
 from stride.runtime import BACKENDS, open_backend, read_weights
 from stride.sampling import SamplingSettings
@@ -29,6 +30,7 @@ from stride.settings import RuntimeSettings, load_settings
 from stride.text import TextCodec, TextError, TextStream
 
 LOOPBACK = "127.0.0.1"
+OPEN_PATHS = ("/livez", "/readyz")
 MOST_MESSAGES = 128
 MOST_STOP_STRINGS = 4
 MOST_STOP_BYTES = 128
@@ -77,12 +79,20 @@ class CompletionBody(GenerationBody):
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, code: str, message: str, retry_seconds: int | None = None):
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        retry_seconds: int | None = None,
+        needs_key: bool = False,
+    ):
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
         self.retry_seconds = retry_seconds
+        self.needs_key = needs_key
 
 
 def error_body(status: int, code: str, message: str) -> dict:
@@ -92,7 +102,34 @@ def error_body(status: int, code: str, message: str) -> dict:
 
 def error_response(error: ApiError) -> JSONResponse:
     headers = {} if error.retry_seconds is None else {"Retry-After": str(error.retry_seconds)}
+    if error.needs_key:
+        headers["WWW-Authenticate"] = "Bearer"
     return JSONResponse(error_body(error.status, error.code, error.message), error.status, headers)
+
+
+class KeyCheck:
+    def __init__(self, app: ASGIApp, tenants: dict[str, str]):
+        self._app = app
+        self._tenants = tenants
+
+    def find_tenant(self, scope: Scope) -> str | None:
+        values = [value for name, value in scope["headers"] if name == b"authorization"]
+        if len(values) != 1:
+            return None
+        scheme, _, key = values[0].decode("latin-1").partition(" ")
+        return self._tenants.get(digest(key.strip())) if scheme.lower() == "bearer" else None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["path"] not in OPEN_PATHS:
+            tenant = self.find_tenant(scope)
+            if tenant is None:
+                error = ApiError(
+                    401, "invalid_api_key", "a valid API key is needed", needs_key=True
+                )
+                await error_response(error)(scope, receive, send)
+                return
+            scope.setdefault("state", {})["tenant"] = tenant
+        await self._app(scope, receive, send)
 
 
 class BodyLimit:
@@ -169,7 +206,7 @@ class Service:
         self.settings = settings
         self._tokenizers = asyncio.Semaphore(MOST_TOKENIZERS)
 
-    async def start(self, body: GenerationBody, text: str | list[dict]) -> Generation:
+    async def start(self, body: GenerationBody, text: str | list[dict], tenant: str) -> Generation:
         if body.model != self.model:
             raise ApiError(404, "model_not_found", f"this server only has {self.model}")
         serving = self.settings.serving
@@ -202,6 +239,7 @@ class Service:
                 sampling,
                 TextStream(self.codec, stops),
                 generation.deliver,
+                tenant,
             )
         except TextError as error:
             raise ApiError(400, "invalid_text", str(error)) from error
@@ -320,7 +358,7 @@ async def whole_reply(request: Request, generation: Generation, reply: ReplyForm
         await asyncio.gather(collecting, leaving, return_exceptions=True)
 
 
-def create_app(service: Service) -> FastAPI:
+def create_app(service: Service, tenants: dict[str, str] | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         service.engine.start()
@@ -331,6 +369,8 @@ def create_app(service: Service) -> FastAPI:
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimit, most_bytes=service.settings.max_prompt_bytes)
+    if tenants is not None:
+        app.add_middleware(KeyCheck, tenants=tenants)
 
     @app.exception_handler(ApiError)
     async def api_error(request: Request, error: ApiError) -> JSONResponse:
@@ -347,7 +387,7 @@ def create_app(service: Service) -> FastAPI:
         return error_response(ApiError(error.status_code, "http_error", str(error.detail)))
 
     async def respond(request: Request, body: GenerationBody, text: str | list[dict], chat: bool):
-        generation = await service.start(body, text)
+        generation = await service.start(body, text, getattr(request.state, "tenant", ""))
         reply = ReplyFormat(chat, service.model)
         if not body.stream:
             return JSONResponse(await whole_reply(request, generation, reply))
@@ -388,13 +428,27 @@ def create_app(service: Service) -> FastAPI:
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="stride-serve")
-    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--keys", type=Path, help="file of names and key digests")
+    parser.add_argument("--new-key", metavar="NAME", help="add a key to --keys, print it and exit")
     parser.add_argument("--backend", choices=SERVING_BACKENDS, default="metal-int8")
     parser.add_argument("--settings", type=Path)
     parser.add_argument("--model-name", default=None)
     parser.add_argument("--port", type=int, default=8000)
     arguments = parser.parse_args()
+    if arguments.new_key is not None:
+        if arguments.keys is None:
+            parser.error("--new-key needs --keys")
+        try:
+            print(add_key(arguments.keys, arguments.new_key))
+        except (OSError, ValueError) as error:
+            print(f"cannot add the key: {error}", file=sys.stderr)
+            return 2
+        return 0
+    if arguments.manifest is None:
+        parser.error("--manifest is needed to serve")
     try:
+        tenants = None if arguments.keys is None else load_keys(arguments.keys)
         settings = load_settings(arguments.settings)
         directory = verify_snapshot(arguments.manifest)
         spec = load_spec(directory)
@@ -408,7 +462,7 @@ def main() -> int:
         return 2
     service = Service(engine, codec, arguments.model_name or directory.name, settings)
     uvicorn.run(
-        create_app(service),
+        create_app(service, tenants),
         host=LOOPBACK,
         port=arguments.port,
         log_level="warning",

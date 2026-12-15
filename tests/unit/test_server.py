@@ -2,12 +2,14 @@ import asyncio
 import json
 import threading
 import time
+from contextlib import contextmanager
 
 import httpx
 import pytest
 import uvicorn
 
 from stride.engine import Engine
+from stride.keys import digest
 from stride.runtime import open_backend
 from stride.server import Service, create_app
 from stride.settings import RuntimeSettings, ServingSettings
@@ -63,10 +65,10 @@ def engine(toy_spec, slow_backend):
     return Engine(toy_spec, slow_backend, RuntimeSettings(serving=serving), 64)
 
 
-@pytest.fixture
-def client(engine):
+@contextmanager
+def serve(engine, tenants=None):
     settings = RuntimeSettings(max_prompt_bytes=4096, serving=engine._settings.serving)
-    app = create_app(Service(engine, ToyCodec(), MODEL, settings))
+    app = create_app(Service(engine, ToyCodec(), MODEL, settings), tenants)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -79,6 +81,12 @@ def client(engine):
     server.should_exit = True
     thread.join(20)
     assert not thread.is_alive()
+
+
+@pytest.fixture
+def client(engine):
+    with serve(engine) as connection:
+        yield connection
 
 
 def chat(text="hello", **changes):
@@ -281,3 +289,60 @@ def test_usage_reports_reused_prompt_tokens(client, engine):
     assert second["usage"]["prompt_tokens_details"] == {"cached_tokens": 16}
     assert first["choices"] == second["choices"]
     assert engine.storage.usage().held_pages == 0
+
+
+@pytest.fixture
+def locked_client(engine):
+    with serve(engine, {digest("key-a"): "a", digest("key-b"): "b"}) as connection:
+        yield connection
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Authorization": "key-a"},
+        {"Authorization": "Basic key-a"},
+        {"Authorization": "Bearer"},
+        {"Authorization": "Bearer key-c"},
+        {"Authorization": f"Bearer {digest('key-a')}"},
+        {"Authorization": "Bearer key-a key-b"},
+        {"Authorization": b"Bearer \xff\xfe"},
+        [("Authorization", "Bearer key-a"), ("Authorization", "Bearer key-b")],
+    ],
+)
+def test_requests_without_a_valid_key_are_refused(locked_client, engine, headers):
+    for method, path in (
+        ("POST", "/v1/chat/completions"),
+        ("POST", "/v1/completions"),
+        ("GET", "/v1/models"),
+        ("GET", "/missing"),
+        ("GET", "/v1/livez"),
+    ):
+        response = locked_client.request(method, path, json=chat(), headers=headers)
+        assert response.status_code == 401
+        assert response.headers["www-authenticate"] == "Bearer"
+        assert response.json()["error"]["code"] == "invalid_api_key"
+    assert engine.steps == 0
+
+
+def test_refusal_comes_before_the_body_is_checked(locked_client):
+    for content in (b" " * 10_000, b"{"):
+        response = locked_client.post("/v1/chat/completions", content=content)
+        assert response.status_code == 401
+
+
+def test_each_key_only_reuses_its_own_prompts(locked_client):
+    def reused(key):
+        headers = {"Authorization": f"Bearer {key}"}
+        body = chat("the same long question")
+        reply = locked_client.post("/v1/chat/completions", json=body, headers=headers)
+        assert reply.status_code == 200
+        return reply.json()["usage"]["prompt_tokens_details"]["cached_tokens"]
+
+    assert [reused(key) for key in ("key-a", "key-b", "key-a", "key-b")] == [0, 0, 16, 16]
+
+
+def test_health_checks_need_no_key(locked_client):
+    assert locked_client.get("/livez").status_code == 200
+    assert locked_client.get("/readyz").status_code == 200
