@@ -9,6 +9,7 @@ from stride.engine import Engine
 from stride.runtime import BatchItem, open_backend
 from stride.sampling import SamplingSettings
 from stride.settings import RuntimeSettings, ServingSettings
+from stride.tenants import Tenant
 from stride.text import TextStream
 
 BACKENDS = ("cpu-scalar", "cpu", "metal-fp32", "metal", "metal-int8")
@@ -45,7 +46,7 @@ def make_engine(toy_spec, backend, **changes):
 def run(engine, ids, tokens=6, scope="", steps=1000):
     outputs = []
     stream = TextStream(LetterCodec(), ())
-    engine.submit(ids, tokens, SamplingSettings(), stream, outputs.append, scope)
+    engine.submit(ids, tokens, SamplingSettings(), stream, outputs.append, Tenant(scope))
     for _ in range(steps):
         if not engine.step():
             break

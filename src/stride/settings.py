@@ -82,7 +82,7 @@ class SpeculationSettings:
 
 @dataclass(frozen=True)
 class ServingSettings:
-    most_active: int = 4
+    most_active: int = 8
     most_waiting: int = 32
     rows_per_step: int = 256
     prompt_rows_per_request: int = 128
@@ -96,6 +96,10 @@ class ServingSettings:
     request_seconds: float = 120.0
     prefix_sharing: bool = True
     prefix_idle_seconds: float = 600.0
+    most_active_per_tenant: int = 6
+    most_open_per_tenant: int = 12
+    most_passes: int = 8
+    decode_row_cost: float = 10.0
 
     def __post_init__(self):
         require_positive_integers(
@@ -110,6 +114,9 @@ class ServingSettings:
                 "most_new_tokens",
                 "default_new_tokens",
                 "most_pending_events",
+                "most_active_per_tenant",
+                "most_open_per_tenant",
+                "most_passes",
             ),
         )
         if self.most_active >= self.rows_per_step:
@@ -123,6 +130,7 @@ class ServingSettings:
             "queue_seconds",
             "request_seconds",
             "prefix_idle_seconds",
+            "decode_row_cost",
         ):
             value = getattr(self, name)
             if type(value) not in (int, float) or not 0 < value < float("inf"):

@@ -25,8 +25,9 @@ from stride.keys import add_key, digest, load_keys
 from stride.manifest import WEIGHTS_NAME, verify_snapshot
 from stride.runtime import BACKENDS, open_backend, read_weights
 from stride.sampling import SamplingSettings
-from stride.scheduler import QueueFullError
+from stride.scheduler import QueueFullError, TenantQueueFullError
 from stride.settings import RuntimeSettings, load_settings
+from stride.tenants import ANONYMOUS, RateLimitError, Tenant
 from stride.text import TextCodec, TextError, TextStream
 
 LOOPBACK = "127.0.0.1"
@@ -108,11 +109,11 @@ def error_response(error: ApiError) -> JSONResponse:
 
 
 class KeyCheck:
-    def __init__(self, app: ASGIApp, tenants: dict[str, str]):
+    def __init__(self, app: ASGIApp, tenants: dict[str, Tenant]):
         self._app = app
         self._tenants = tenants
 
-    def find_tenant(self, scope: Scope) -> str | None:
+    def find_tenant(self, scope: Scope) -> Tenant | None:
         values = [value for name, value in scope["headers"] if name == b"authorization"]
         if len(values) != 1:
             return None
@@ -206,7 +207,9 @@ class Service:
         self.settings = settings
         self._tokenizers = asyncio.Semaphore(MOST_TOKENIZERS)
 
-    async def start(self, body: GenerationBody, text: str | list[dict], tenant: str) -> Generation:
+    async def start(
+        self, body: GenerationBody, text: str | list[dict], tenant: Tenant
+    ) -> Generation:
         if body.model != self.model:
             raise ApiError(404, "model_not_found", f"this server only has {self.model}")
         serving = self.settings.serving
@@ -243,6 +246,10 @@ class Service:
             )
         except TextError as error:
             raise ApiError(400, "invalid_text", str(error)) from error
+        except TenantQueueFullError as error:
+            raise ApiError(429, "too_many_open_requests", str(error), retry_seconds=1) from error
+        except RateLimitError as error:
+            raise ApiError(429, "rate_limited", str(error), error.retry_seconds) from error
         except QueueFullError as error:
             raise ApiError(429, "queue_full", str(error), retry_seconds=1) from error
         except EngineStoppedError as error:
@@ -358,7 +365,7 @@ async def whole_reply(request: Request, generation: Generation, reply: ReplyForm
         await asyncio.gather(collecting, leaving, return_exceptions=True)
 
 
-def create_app(service: Service, tenants: dict[str, str] | None = None) -> FastAPI:
+def create_app(service: Service, tenants: dict[str, Tenant] | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         service.engine.start()
@@ -387,7 +394,7 @@ def create_app(service: Service, tenants: dict[str, str] | None = None) -> FastA
         return error_response(ApiError(error.status_code, "http_error", str(error.detail)))
 
     async def respond(request: Request, body: GenerationBody, text: str | list[dict], chat: bool):
-        generation = await service.start(body, text, getattr(request.state, "tenant", ""))
+        generation = await service.start(body, text, getattr(request.state, "tenant", ANONYMOUS))
         reply = ReplyFormat(chat, service.model)
         if not body.stream:
             return JSONResponse(await whole_reply(request, generation, reply))

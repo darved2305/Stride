@@ -13,9 +13,14 @@ from stride.keys import digest
 from stride.runtime import open_backend
 from stride.server import Service, create_app
 from stride.settings import RuntimeSettings, ServingSettings
+from stride.tenants import Tenant
 from stride.text import TextError
 
 MODEL = "toy"
+TENANTS = {
+    digest("key-a"): Tenant("a"),
+    digest("key-b"): Tenant("b", most_open=1, tokens_per_minute=60),
+}
 
 
 class ToyCodec:
@@ -293,7 +298,7 @@ def test_usage_reports_reused_prompt_tokens(client, engine):
 
 @pytest.fixture
 def locked_client(engine):
-    with serve(engine, {digest("key-a"): "a", digest("key-b"): "b"}) as connection:
+    with serve(engine, TENANTS) as connection:
         yield connection
 
 
@@ -346,3 +351,27 @@ def test_each_key_only_reuses_its_own_prompts(locked_client):
 def test_health_checks_need_no_key(locked_client):
     assert locked_client.get("/livez").status_code == 200
     assert locked_client.get("/readyz").status_code == 200
+
+
+def test_limits_of_a_key_are_reported(locked_client, slow_backend):
+    headers = {"Authorization": "Bearer key-b"}
+
+    def send(**changes):
+        body = chat("hi", **changes)
+        return locked_client.post("/v1/chat/completions", json=body, headers=headers)
+
+    assert send(max_tokens=50).status_code == 200
+    never = send(messages=[{"role": "user", "content": "x" * 20}], max_tokens=50)
+    assert (never.status_code, never.json()["error"]["code"]) == (422, "too_many_tokens")
+    slow_backend.delay = 0.05
+    body = chat("hi", stream=True)
+    with locked_client.stream("POST", "/v1/chat/completions", json=body, headers=headers) as first:
+        assert first.status_code == 200
+        second = send(max_tokens=1)
+        assert second.status_code == 429
+        assert second.json()["error"]["code"] in ("too_many_open_requests", "rate_limited")
+    slow_backend.delay = 0.0
+    refused = [send(max_tokens=40) for _ in range(3)][-1]
+    assert refused.status_code == 429
+    assert refused.json()["error"]["code"] == "rate_limited"
+    assert 1 <= int(refused.headers["retry-after"]) <= 60

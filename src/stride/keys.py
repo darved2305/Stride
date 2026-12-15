@@ -6,6 +6,8 @@ import secrets
 import tempfile
 from pathlib import Path
 
+from stride.tenants import Tenant
+
 KEY_PREFIX = "sk-stride-"
 SECRET_BYTES = 32
 TENANT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -27,40 +29,62 @@ def reject_repeats(pairs: list[tuple[str, object]]) -> dict:
     return values
 
 
-def load_keys(path: Path) -> dict[str, str]:
+def parse_tenant(name: str, entry: object) -> tuple[str, Tenant]:
+    values = {"key": entry} if isinstance(entry, str) else entry
+    if not isinstance(values, dict):
+        raise KeyFileError(f"invalid entry for {name}")
+    stored = values.get("key")
+    if not isinstance(stored, str) or not DIGEST.fullmatch(stored):
+        raise KeyFileError(f"invalid key digest for {name}")
+    limits = {item: value for item, value in values.items() if item != "key"}
+    if unknown := sorted(limits.keys() - {"weight", "most_open", "tokens_per_minute"}):
+        raise KeyFileError(f"unknown settings for {name}: {', '.join(unknown)}")
     try:
-        tenants = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=reject_repeats)
+        return stored, Tenant(name, **limits)
+    except ValueError as error:
+        raise KeyFileError(f"{name}: {error}") from error
+
+
+def read_entries(path: Path) -> dict[str, object]:
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=reject_repeats)
     except KeyFileError:
         raise
     except (OSError, ValueError, RecursionError) as error:
         raise KeyFileError(f"cannot read the key file: {error}") from error
-    if not isinstance(tenants, dict) or not tenants:
+    if not isinstance(entries, dict) or not entries:
         raise KeyFileError("the key file must map at least one name to a key digest")
-    for tenant, stored in tenants.items():
-        if not TENANT_NAME.fullmatch(tenant):
-            raise KeyFileError(f"invalid name in the key file: {tenant!r}")
-        if not isinstance(stored, str) or not DIGEST.fullmatch(stored):
-            raise KeyFileError(f"invalid key digest for {tenant}")
-    names = {stored: tenant for tenant, stored in tenants.items()}
-    if len(names) != len(tenants):
-        raise KeyFileError("two names in the key file have the same key")
-    return names
+    return entries
+
+
+def load_keys(path: Path) -> dict[str, Tenant]:
+    entries = read_entries(path)
+    tenants = {}
+    for name, entry in entries.items():
+        if not TENANT_NAME.fullmatch(name):
+            raise KeyFileError(f"invalid name in the key file: {name!r}")
+        stored, tenant = parse_tenant(name, entry)
+        if stored in tenants:
+            raise KeyFileError("two names in the key file have the same key")
+        tenants[stored] = tenant
+    return tenants
 
 
 def add_key(path: Path, tenant: str) -> str:
     if not TENANT_NAME.fullmatch(tenant):
         raise KeyFileError("a name needs 1 to 64 of a-z, 0-9, - and _, starting with a-z or 0-9")
-    tenants = {}
+    entries = {}
     if path.exists():
-        tenants = {name: stored for stored, name in load_keys(path).items()}
-    if tenant in tenants:
+        load_keys(path)
+        entries = read_entries(path)
+    if tenant in entries:
         raise KeyFileError(f"{tenant} already has a key")
     key = KEY_PREFIX + secrets.token_urlsafe(SECRET_BYTES)
-    tenants[tenant] = digest(key)
+    entries[tenant] = digest(key)
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-            json.dump(tenants, file, indent=2)
+            json.dump(entries, file, indent=2)
             file.write("\n")
         os.replace(temporary, path)
     except BaseException:

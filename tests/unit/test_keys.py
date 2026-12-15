@@ -6,12 +6,13 @@ import pytest
 
 from stride import server
 from stride.keys import KeyFileError, add_key, digest, load_keys
+from stride.tenants import Tenant
 
 
 def test_new_keys_are_stored_as_digests(tmp_path):
     path = tmp_path / "keys.json"
     keys = {name: add_key(path, name) for name in ("ana", "ben")}
-    assert load_keys(path) == {digest(key): name for name, key in keys.items()}
+    assert load_keys(path) == {digest(key): Tenant(name) for name, key in keys.items()}
     assert all(key not in path.read_text() for key in keys.values())
     assert path.stat().st_mode & 0o777 == 0o600
     assert os.listdir(tmp_path) == ["keys.json"]
@@ -36,9 +37,23 @@ def test_a_failed_addition_keeps_the_file(tmp_path, monkeypatch):
     assert os.listdir(tmp_path) == ["keys.json"]
 
 
+def test_limits_are_read_and_kept_when_a_key_is_added(tmp_path):
+    path = tmp_path / "keys.json"
+    limits = {"weight": 2, "most_open": 3, "tokens_per_minute": 500}
+    path.write_text(json.dumps({"ana": {"key": "0" * 64, **limits}, "ben": "1" * 64}))
+    add_key(path, "cal")
+    tenants = {tenant.name: tenant for tenant in load_keys(path).values()}
+    assert tenants["ana"] == Tenant("ana", **limits)
+    assert tenants["ben"] == Tenant("ben")
+    assert tenants["cal"].name == "cal"
+
+
 @pytest.mark.parametrize(
     "content",
     [
+        json.dumps({"ana": {"key": "0" * 64, "speed": 1}}),
+        json.dumps({"ana": {"key": "0" * 64, "weight": -1}}),
+        json.dumps({"ana": {"weight": 1}}),
         "",
         "{}",
         "[]",
@@ -62,7 +77,7 @@ def test_command_prints_a_new_key_once(tmp_path, monkeypatch, capsys):
     path = tmp_path / "keys.json"
     monkeypatch.setattr(sys, "argv", ["stride-serve", "--keys", str(path), "--new-key", "ana"])
     assert server.main() == 0
-    assert load_keys(path) == {digest(capsys.readouterr().out.strip()): "ana"}
+    assert load_keys(path) == {digest(capsys.readouterr().out.strip()): Tenant("ana")}
     assert server.main() == 2
     assert "already has a key" in capsys.readouterr().err
     monkeypatch.setattr(sys, "argv", ["stride-serve", "--new-key", "ana"])

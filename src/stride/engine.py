@@ -12,6 +12,7 @@ from stride.sampling import SamplingSettings, choose_token
 from stride.scheduler import Chunk, Scheduler
 from stride.scheduler import Sequence as ScheduledSequence
 from stride.settings import RuntimeSettings
+from stride.tenants import ANONYMOUS, Tenant, TokenBudget
 from stride.text import TextStream
 
 IDLE_SECONDS = 0.02
@@ -67,6 +68,7 @@ class Engine:
         self._stopping = False
         self._thread: threading.Thread | None = None
         self._next_expiry = 0.0
+        self._budgets: dict[str, TokenBudget] = {}
         self.steps = 0
 
     def submit(
@@ -76,18 +78,44 @@ class Engine:
         sampling: SamplingSettings,
         text_stream: TextStream,
         deliver: Callable[[Output], None],
-        scope: str = "",
+        tenant: Tenant = ANONYMOUS,
     ) -> Ticket:
         validate_request(self._spec, prompt_ids, max_new_tokens, self._settings.max_sequence_tokens)
-        sequence = ScheduledSequence(list(prompt_ids), max_new_tokens, sampling, text_stream, scope)
+        sequence = ScheduledSequence(
+            list(prompt_ids), max_new_tokens, sampling, text_stream, tenant
+        )
         with self._changed:
             if self._stopping:
                 raise EngineStoppedError("the engine is stopping")
-            self._scheduler.submit(sequence)
-            ticket = Ticket(next(self._numbers), sequence, deliver, self._clock())
+            now = self._clock()
+            budget = self._budget(tenant, now)
+            most_tokens = len(prompt_ids) + max_new_tokens
+            if budget is not None:
+                budget.take(most_tokens, now)
+            try:
+                self._scheduler.submit(sequence)
+            except (RuntimeError, ValueError):
+                if budget is not None:
+                    budget.give_back(most_tokens, now)
+                raise
+            ticket = Ticket(next(self._numbers), sequence, deliver, now)
             self._tickets[sequence] = ticket
             self._changed.notify()
         return ticket
+
+    def _budget(self, tenant: Tenant, now: float) -> TokenBudget | None:
+        if tenant.tokens_per_minute is None:
+            return None
+        if tenant.name not in self._budgets:
+            self._budgets[tenant.name] = TokenBudget(tenant.tokens_per_minute, now)
+        return self._budgets[tenant.name]
+
+    def _return_unused_tokens(self, sequence: ScheduledSequence) -> None:
+        now = self._clock()
+        budget = self._budget(sequence.tenant, now)
+        if budget is not None:
+            unread = 0 if sequence.fed_tokens else sequence.prompt_tokens
+            budget.give_back(unread + sequence.max_new_tokens - sequence.generated_tokens, now)
 
     def cancel(self, ticket: Ticket) -> None:
         with self._changed:
@@ -111,6 +139,7 @@ class Engine:
         sequence = ticket.sequence
         output = Output(text, sequence.generated_tokens, sequence.reused_tokens, reason)
         if reason is not None:
+            self._return_unused_tokens(sequence)
             self._scheduler.remove(sequence)
             del self._tickets[sequence]
         ticket.deliver(output)
@@ -137,6 +166,7 @@ class Engine:
 
     def _advance(self, chunk: Chunk, logits) -> None:
         sequence = chunk.sequence
+        self._scheduler.charge(chunk)
         finished_prompt = chunk.reaches_the_end
         sequence.fed_tokens += chunk.tokens
         ticket = self._tickets.get(sequence)
