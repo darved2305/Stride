@@ -51,6 +51,9 @@ def test_missing_values_use_defaults(tmp_path):
         '{"gpu": {"working_set_fraction": NaN}}',
         '{"gpu": {"working_set_fraction": "1"}}',
         '{"gpu": {"matrix_accelerators": 1}}',
+        '{"serving": {"prefix_sharing": 1}}',
+        '{"serving": {"prefix_idle_seconds": 0}}',
+        '{"serving": {"prefix_idle_seconds": "600"}}',
     ],
 )
 def test_invalid_settings_are_rejected(tmp_path, content):

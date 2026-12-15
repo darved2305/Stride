@@ -219,6 +219,7 @@ def usage(generation: Generation, output: Output) -> dict:
         "prompt_tokens": generation.prompt_tokens,
         "completion_tokens": output.generated_tokens,
         "total_tokens": generation.prompt_tokens + output.generated_tokens,
+        "prompt_tokens_details": {"cached_tokens": output.reused_tokens},
     }
 
 

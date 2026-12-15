@@ -829,6 +829,7 @@ KeyValueCache::KeyValueCache(const Model* owner, std::size_t capacity_tokens,
                              std::unique_ptr<PagedSequence> sequence)
     : owner_(owner),
       capacity_tokens_(capacity_tokens),
+      committed_tokens_(sequence == nullptr ? 0 : sequence->committed_tokens()),
       storage_(std::move(storage)),
       sequence_(std::move(sequence)) {}
 
@@ -843,6 +844,13 @@ void KeyValueCache::truncate(std::size_t tokens) {
         sequence_->truncate(tokens);
     }
     committed_tokens_ = tokens;
+}
+
+void KeyValueCache::publish() {
+    const std::scoped_lock lock(in_use_);
+    if (sequence_ != nullptr) {
+        sequence_->publish();
+    }
 }
 
 std::size_t KeyValueCache::storage_bytes() const {
@@ -937,12 +945,27 @@ std::span<const std::byte> PagedStorage::contents() const {
     return {static_cast<const std::byte*>(storage_->buffer.contents), storage_->buffer.length};
 }
 
-std::unique_ptr<KeyValueCache> PagedStorage::open(std::size_t most_tokens) {
+void PagedStorage::check_length(std::size_t most_tokens) const {
     if (most_tokens == 0 || most_tokens > most_positions_) {
         throw std::invalid_argument("cache capacity must be between 1 and " +
                                     std::to_string(most_positions_) + " tokens");
     }
-    std::unique_ptr<PagedSequence> sequence = pages_->open(most_tokens);
+}
+
+std::unique_ptr<KeyValueCache> PagedStorage::open(std::size_t most_tokens) {
+    check_length(most_tokens);
+    return hold(most_tokens, pages_->open(most_tokens));
+}
+
+std::unique_ptr<KeyValueCache> PagedStorage::open_shared(std::size_t most_tokens,
+                                                         std::span<const std::int64_t> prompt,
+                                                         std::string_view scope) {
+    check_length(most_tokens);
+    return hold(most_tokens, pages_->open_shared(most_tokens, prompt, scope));
+}
+
+std::unique_ptr<KeyValueCache> PagedStorage::hold(std::size_t most_tokens,
+                                                  std::unique_ptr<PagedSequence> sequence) {
     if (sequence == nullptr) {
         return nullptr;
     }
@@ -1148,9 +1171,9 @@ void bind_pages(id<MTLComputeCommandEncoder> encoder, const CacheView& cache) {
 
 class StepPages {
 public:
-    StepPages(PagedSequence* sequence, std::size_t rows) : sequence_(sequence) {
+    StepPages(PagedSequence* sequence, std::span<const std::int64_t> ids) : sequence_(sequence) {
         if (sequence_ != nullptr) {
-            pages_ = sequence_->begin_step(rows);
+            pages_ = sequence_->begin_step(ids);
         }
     }
     StepPages(StepPages&& other) noexcept
@@ -1397,7 +1420,7 @@ std::vector<std::vector<float>> Model::forward_batch(std::span<const BatchEntry>
     std::vector<StepPages> steps;
     steps.reserve(batch.size());
     for (std::size_t index = 0; index < batch.size(); ++index) {
-        steps.emplace_back(batch[index].cache->sequence_.get(), batch[index].ids.size());
+        steps.emplace_back(batch[index].cache->sequence_.get(), batch[index].ids);
         sequences[index].pages = steps.back().pages();
         total_pages += steps.back().pages().size();
     }

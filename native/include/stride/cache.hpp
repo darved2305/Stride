@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string_view>
 
 #include "stride/pages.hpp"
 #include "stride/tensor.hpp"
@@ -26,7 +28,7 @@ protected:
 
     SequenceCache(const ModelShape& shape, std::size_t capacity_tokens);
 
-    virtual void begin_step(std::size_t rows) = 0;
+    virtual void begin_step(std::span<const std::int64_t> ids) = 0;
     virtual void append(std::size_t layer, std::size_t head, ConstMatrix k, ConstMatrix v) = 0;
     virtual ConstMatrix keys(std::size_t layer, std::size_t head, std::size_t tokens) = 0;
     virtual ConstMatrix values(std::size_t layer, std::size_t head, std::size_t tokens) = 0;
@@ -46,7 +48,7 @@ public:
     std::size_t storage_bytes() const { return storage_.bytes(); }
 
 private:
-    void begin_step(std::size_t rows) override { step_rows_ = rows; }
+    void begin_step(std::span<const std::int64_t> ids) override { step_rows_ = ids.size(); }
     void append(std::size_t layer, std::size_t head, ConstMatrix k, ConstMatrix v) override;
     ConstMatrix keys(std::size_t layer, std::size_t head, std::size_t tokens) override;
     ConstMatrix values(std::size_t layer, std::size_t head, std::size_t tokens) override;
@@ -69,6 +71,10 @@ public:
                                                 std::size_t tokens_per_page);
 
     std::unique_ptr<PagedCache> open(std::size_t most_tokens);
+    std::unique_ptr<PagedCache> open_shared(std::size_t most_tokens,
+                                            std::span<const std::int64_t> prompt,
+                                            std::string_view scope);
+    std::size_t drop_idle(double idle_seconds) { return pages_->drop_idle(idle_seconds); }
     PoolUsage usage() const { return pages_->usage(); }
     std::size_t storage_bytes() const { return storage_.bytes(); }
 
@@ -80,6 +86,8 @@ private:
 
     Matrix page_rows(std::size_t layer, std::size_t kind, std::size_t head, std::uint32_t page);
     void scrub(std::uint32_t page);
+    std::unique_ptr<PagedCache> hold(std::size_t most_tokens,
+                                     std::unique_ptr<PagedSequence> sequence);
 
     ModelShape shape_;
     std::size_t capacity_pages_;
@@ -94,6 +102,7 @@ class PagedCache final : public SequenceCache {
 public:
     void truncate(std::size_t tokens) override;
     std::size_t committed_tokens() const override { return sequence_->committed_tokens(); }
+    void publish();
 
 private:
     friend class PagedStorage;
@@ -101,7 +110,7 @@ private:
     PagedCache(std::shared_ptr<PagedStorage> storage, std::size_t most_tokens,
                std::unique_ptr<PagedSequence> sequence);
 
-    void begin_step(std::size_t rows) override;
+    void begin_step(std::span<const std::int64_t> ids) override;
     void append(std::size_t layer, std::size_t head, ConstMatrix k, ConstMatrix v) override;
     ConstMatrix keys(std::size_t layer, std::size_t head, std::size_t tokens) override;
     ConstMatrix values(std::size_t layer, std::size_t head, std::size_t tokens) override;

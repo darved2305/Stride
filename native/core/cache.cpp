@@ -95,7 +95,17 @@ PagedStorage::PagedStorage(const ModelShape& shape, std::size_t capacity_pages,
 }
 
 std::unique_ptr<PagedCache> PagedStorage::open(std::size_t most_tokens) {
-    std::unique_ptr<PagedSequence> sequence = pages_->open(most_tokens);
+    return hold(most_tokens, pages_->open(most_tokens));
+}
+
+std::unique_ptr<PagedCache> PagedStorage::open_shared(std::size_t most_tokens,
+                                                      std::span<const std::int64_t> prompt,
+                                                      std::string_view scope) {
+    return hold(most_tokens, pages_->open_shared(most_tokens, prompt, scope));
+}
+
+std::unique_ptr<PagedCache> PagedStorage::hold(std::size_t most_tokens,
+                                               std::unique_ptr<PagedSequence> sequence) {
     if (sequence == nullptr) {
         return nullptr;
     }
@@ -131,9 +141,14 @@ void PagedCache::truncate(std::size_t tokens) {
     sequence_->truncate(tokens);
 }
 
-void PagedCache::begin_step(std::size_t rows) {
+void PagedCache::publish() {
+    const std::scoped_lock lock(in_use_);
+    sequence_->publish();
+}
+
+void PagedCache::begin_step(std::span<const std::int64_t> ids) {
     std::unique_lock gathered(storage_->gathered_in_use_);
-    step_pages_ = sequence_->begin_step(rows);
+    step_pages_ = sequence_->begin_step(ids);
     step_lock_ = std::move(gathered);
 }
 

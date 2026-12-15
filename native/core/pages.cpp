@@ -1,9 +1,12 @@
 #include "stride/pages.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 #include <utility>
+
+#include "stride/prefix.hpp"
 
 namespace stride {
 
@@ -26,21 +29,37 @@ std::size_t PagePool::pages_for(std::size_t tokens) const {
     return tokens / tokens_per_page_ + (tokens % tokens_per_page_ != 0);
 }
 
-std::optional<SequenceId> PagePool::open(std::size_t most_tokens) {
+std::optional<SequenceId> PagePool::open(std::size_t most_tokens,
+                                         std::span<const PageHandle> shared) {
     const std::size_t needed = pages_for(most_tokens);
     if (needed == 0 || needed > pages_.size()) {
         throw std::invalid_argument("a sequence of this length can never fit in the pool");
     }
-    if (needed > free_.size() - promised_pages_) {
+    if (shared.size() > most_tokens / tokens_per_page_ ||
+        !std::ranges::all_of(shared, [&](PageHandle page) {
+            return is_current(page) && pages_[page.id].shared;
+        })) {
+        throw std::invalid_argument("a sequence can only start from shared pages that fit in it");
+    }
+    const std::size_t added = needed - shared.size();
+    if (added > free_.size() - promised_pages_) {
         return std::nullopt;
     }
     const SequenceId id{next_sequence_};
-    Sequence sequence{
-        .pages = {}, .most_tokens = most_tokens, .promised_pages = needed, .step = std::nullopt};
+    Sequence sequence{.pages = {},
+                      .most_tokens = most_tokens,
+                      .committed_tokens = shared.size() * tokens_per_page_,
+                      .promised_pages = added,
+                      .shared_pages = shared.size(),
+                      .step = std::nullopt};
     sequence.pages.reserve(needed);
+    sequence.pages.assign(shared.begin(), shared.end());
     sequences_.emplace(id, std::move(sequence));
     ++next_sequence_;
-    promised_pages_ += needed;
+    promised_pages_ += added;
+    for (const PageHandle page : shared) {
+        ++pages_[page.id].sequences;
+    }
     return id;
 }
 
@@ -48,13 +67,8 @@ void PagePool::close(SequenceId id) {
     Sequence& sequence = find(id);
     promised_pages_ -= sequence.promised_pages;
     for (const PageHandle page : sequence.pages) {
-        Page& entry = pages_[page.id];
-        if (entry.step_pins == 0) {
-            retire(page);
-        } else {
-            entry.state = PageState::draining;
-            ++draining_pages_;
-        }
+        --pages_[page.id].sequences;
+        release_unowned(page);
     }
     sequences_.erase(id);
 }
@@ -67,7 +81,53 @@ void PagePool::truncate(SequenceId id, std::size_t tokens) {
     if (tokens > sequence.committed_tokens) {
         throw std::invalid_argument("a sequence cannot be shortened past its committed tokens");
     }
+    if (tokens < sequence.shared_pages * tokens_per_page_) {
+        throw std::invalid_argument("a sequence cannot be shortened into shared pages");
+    }
     sequence.committed_tokens = tokens;
+}
+
+PagePool::Sequence& PagePool::find_complete_page(SequenceId id, std::size_t index) {
+    Sequence& sequence = find(id);
+    if (sequence.step) {
+        throw std::logic_error("pages cannot be shared during a step");
+    }
+    if (index != sequence.shared_pages ||
+        index >= sequence.committed_tokens / tokens_per_page_) {
+        throw std::invalid_argument("only the next complete page can be shared");
+    }
+    return sequence;
+}
+
+void PagePool::share(SequenceId id, std::size_t index) {
+    Sequence& sequence = find_complete_page(id, index);
+    pages_[sequence.pages[index].id].shared = true;
+    ++sequence.shared_pages;
+}
+
+void PagePool::substitute(SequenceId id, std::size_t index, PageHandle shared) {
+    Sequence& sequence = find_complete_page(id, index);
+    if (!is_current(shared) || !pages_[shared.id].shared) {
+        throw std::invalid_argument("the replacement is not a shared page");
+    }
+    const PageHandle replaced = std::exchange(sequence.pages[index], shared);
+    ++pages_[shared.id].sequences;
+    --pages_[replaced.id].sequences;
+    release_unowned(replaced);
+    ++sequence.shared_pages;
+}
+
+void PagePool::unshare(PageHandle page) {
+    if (!is_current(page) || !pages_[page.id].shared) {
+        throw std::invalid_argument("the page is not shared");
+    }
+    pages_[page.id].shared = false;
+    release_unowned(page);
+}
+
+bool PagePool::is_idle(PageHandle page) const {
+    const Page& entry = pages_[page.id];
+    return is_current(page) && entry.shared && entry.sequences == 0 && entry.step_pins == 0;
 }
 
 StepId PagePool::reserve(SequenceId sequence_id, std::size_t rows) {
@@ -100,7 +160,9 @@ StepId PagePool::reserve(SequenceId sequence_id, std::size_t rows) {
     free_.resize(free_.size() - added);
     for (std::size_t index = total - added; index < total; ++index) {
         sequence.pages.push_back(stored.pages[index]);
-        pages_[stored.pages[index].id].state = PageState::held;
+        Page& entry = pages_[stored.pages[index].id];
+        entry.state = PageState::held;
+        entry.sequences = 1;
     }
     for (const PageHandle page : stored.pages) {
         ++pages_[page.id].step_pins;
@@ -134,6 +196,19 @@ void PagePool::finish(StepId id, bool succeeded) {
         }
     }
     steps_.erase(id);
+}
+
+void PagePool::release_unowned(PageHandle page) noexcept {
+    Page& entry = pages_[page.id];
+    if (entry.sequences != 0 || entry.shared) {
+        return;
+    }
+    if (entry.step_pins == 0) {
+        retire(page);
+    } else {
+        entry.state = PageState::draining;
+        ++draining_pages_;
+    }
 }
 
 void PagePool::retire(PageHandle page) noexcept {
@@ -183,14 +258,19 @@ bool PagePool::is_current(PageHandle page) const {
 }
 
 PoolUsage PagePool::usage() const {
+    const auto idle_pages = static_cast<std::size_t>(std::ranges::count_if(
+        pages_, [](const Page& page) {
+            return page.shared && page.sequences == 0 && page.step_pins == 0;
+        }));
     return {.capacity_pages = pages_.size(),
             .free_pages = free_.size(),
             .promised_pages = promised_pages_,
             .held_pages =
-                pages_.size() - free_.size() - draining_pages_ - unscrubbed_.size(),
+                pages_.size() - free_.size() - draining_pages_ - unscrubbed_.size() - idle_pages,
             .draining_pages = draining_pages_,
             .unscrubbed_pages = unscrubbed_.size(),
-            .most_used_pages = most_used_pages_};
+            .most_used_pages = most_used_pages_,
+            .idle_pages = idle_pages};
 }
 
 const PagePool::Sequence& PagePool::find(SequenceId sequence) const {
@@ -220,20 +300,76 @@ std::shared_ptr<SharedPages> SharedPages::create(std::size_t capacity_pages,
 }
 
 SharedPages::SharedPages(std::size_t capacity_pages, std::size_t tokens_per_page, Scrub scrub)
-    : pool_(capacity_pages, tokens_per_page), scrub_(std::move(scrub)) {}
+    : pool_(capacity_pages, tokens_per_page),
+      prefixes_(std::make_unique<PrefixIndex>(pool_)),
+      scrub_(std::move(scrub)) {}
+
+SharedPages::~SharedPages() = default;
 
 std::unique_ptr<PagedSequence> SharedPages::open(std::size_t most_tokens) {
     const std::scoped_lock lock(in_use_);
-    const std::optional<SequenceId> id = pool_.open(most_tokens);
+    return open_after(most_tokens, {}, {}, std::nullopt);
+}
+
+std::unique_ptr<PagedSequence> SharedPages::open_shared(std::size_t most_tokens,
+                                                        std::span<const std::int64_t> prompt,
+                                                        std::string_view scope) {
+    if (prompt.empty() || prompt.size() > most_tokens) {
+        throw std::invalid_argument("the prompt must fit in the sequence");
+    }
+    const std::scoped_lock lock(in_use_);
+    const std::vector<const PrefixNode*> matched =
+        prefixes_->match(scope, prompt.first(prompt.size() - 1));
+    return open_after(most_tokens, matched,
+                      prompt.first(matched.size() * pool_.tokens_per_page()),
+                      std::string(scope));
+}
+
+std::unique_ptr<PagedSequence> SharedPages::open_after(
+    std::size_t most_tokens, std::span<const PrefixNode* const> matched,
+    std::span<const std::int64_t> tokens, std::optional<std::string> scope) {
+    const std::size_t needed = pool_.pages_for(most_tokens);
+    const PoolUsage now = pool_.usage();
+    if (needed <= now.capacity_pages) {
+        const std::size_t available = now.free_pages - now.promised_pages;
+        const std::size_t added = needed - matched.size();
+        if (added > available && !prefixes_->evict(added - available, matched)) {
+            return nullptr;
+        }
+        scrub_released();
+    }
+    std::vector<PageHandle> pages;
+    for (const PrefixNode* node : matched) {
+        pages.push_back(node->page);
+    }
+    std::vector<std::int64_t> recorded;
+    recorded.reserve(most_tokens);
+    recorded.assign(tokens.begin(), tokens.end());
+    const std::optional<SequenceId> id = pool_.open(most_tokens, pages);
     if (!id) {
         return nullptr;
     }
+    const PrefixNode* last = matched.empty() ? nullptr : matched.back();
     try {
-        return std::unique_ptr<PagedSequence>(new PagedSequence(shared_from_this(), *id));
+        std::unique_ptr<PagedSequence> sequence(new PagedSequence(
+            shared_from_this(), *id, std::move(recorded), std::move(scope), last));
+        prefixes_->touch(last, std::chrono::steady_clock::now());
+        return sequence;
     } catch (...) {
         pool_.close(*id);
         throw;
     }
+}
+
+std::size_t SharedPages::drop_idle(double idle_seconds) {
+    if (!(idle_seconds >= 0)) {
+        throw std::invalid_argument("idle seconds must not be negative");
+    }
+    const std::scoped_lock lock(in_use_);
+    const std::size_t dropped =
+        prefixes_->drop_idle(std::chrono::steady_clock::now(), idle_seconds);
+    scrub_released();
+    return dropped;
 }
 
 PoolUsage SharedPages::usage() const {
@@ -249,8 +385,15 @@ void SharedPages::scrub_released() noexcept {
     }
 }
 
-PagedSequence::PagedSequence(std::shared_ptr<SharedPages> shared, SequenceId id)
-    : shared_(std::move(shared)), id_(id) {}
+PagedSequence::PagedSequence(std::shared_ptr<SharedPages> shared, SequenceId id,
+                             std::vector<std::int64_t> tokens, std::optional<std::string> scope,
+                             const PrefixNode* published)
+    : shared_(std::move(shared)),
+      id_(id),
+      tokens_(std::move(tokens)),
+      scope_(std::move(scope)),
+      published_(published),
+      committed_tokens_(tokens_.size()) {}
 
 PagedSequence::~PagedSequence() {
     const std::scoped_lock lock(shared_->in_use_);
@@ -261,13 +404,14 @@ PagedSequence::~PagedSequence() {
 void PagedSequence::truncate(std::size_t tokens) {
     const std::scoped_lock lock(shared_->in_use_);
     shared_->pool_.truncate(id_, tokens);
+    tokens_.resize(tokens);
     committed_tokens_ = tokens;
 }
 
-std::span<const PageHandle> PagedSequence::begin_step(std::size_t rows) {
+std::span<const PageHandle> PagedSequence::begin_step(std::span<const std::int64_t> ids) {
     const std::scoped_lock lock(shared_->in_use_);
-    step_ = shared_->pool_.reserve(id_, rows);
-    step_rows_ = rows;
+    step_ = shared_->pool_.reserve(id_, ids.size());
+    tokens_.insert(tokens_.end(), ids.begin(), ids.end());
     return shared_->pool_.step_pages(step_);
 }
 
@@ -275,9 +419,30 @@ void PagedSequence::finish_step(bool succeeded) noexcept {
     const std::scoped_lock lock(shared_->in_use_);
     if (succeeded) {
         shared_->pool_.commit(step_);
-        committed_tokens_ += step_rows_;
+        committed_tokens_ = tokens_.size();
     } else {
         shared_->pool_.abort(step_);
+        tokens_.resize(committed_tokens_);
+    }
+}
+
+void PagedSequence::publish() {
+    if (!scope_) {
+        return;
+    }
+    const std::scoped_lock lock(shared_->in_use_);
+    const std::size_t page_tokens = shared_->pool_.tokens_per_page();
+    const std::span<const std::int64_t> committed =
+        std::span(tokens_).first(committed_tokens_);
+    const PrefixNode* const before = published_;
+    for (std::size_t first = published_ == nullptr ? 0 : published_->depth * page_tokens;
+         committed.size() - first >= page_tokens; first += page_tokens) {
+        published_ = shared_->prefixes_->extend(*scope_, published_,
+                                                committed.subspan(first, page_tokens), id_);
+    }
+    if (published_ != before) {
+        shared_->prefixes_->touch(published_, std::chrono::steady_clock::now());
+        shared_->scrub_released();
     }
 }
 

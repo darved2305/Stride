@@ -6,6 +6,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -59,6 +60,7 @@ public:
     std::size_t committed_tokens() const { return committed_tokens_; }
     std::size_t capacity_tokens() const { return capacity_tokens_; }
     void truncate(std::size_t tokens);
+    void publish();
     std::size_t storage_bytes() const;
 
 private:
@@ -80,6 +82,10 @@ private:
 class PagedStorage {
 public:
     std::unique_ptr<KeyValueCache> open(std::size_t most_tokens);
+    std::unique_ptr<KeyValueCache> open_shared(std::size_t most_tokens,
+                                               std::span<const std::int64_t> prompt,
+                                               std::string_view scope);
+    std::size_t drop_idle(double idle_seconds) { return pages_->drop_idle(idle_seconds); }
     PoolUsage usage() const { return pages_->usage(); }
     std::span<const std::byte> contents() const;
 
@@ -89,6 +95,10 @@ private:
     PagedStorage(const Model* owner, std::size_t most_positions,
                  std::shared_ptr<KeyValueCache::Storage> storage,
                  std::shared_ptr<SharedPages> pages);
+
+    void check_length(std::size_t most_tokens) const;
+    std::unique_ptr<KeyValueCache> hold(std::size_t most_tokens,
+                                        std::unique_ptr<PagedSequence> sequence);
 
     const Model* owner_;
     std::size_t most_positions_;

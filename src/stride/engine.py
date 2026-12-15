@@ -15,6 +15,7 @@ from stride.settings import RuntimeSettings
 from stride.text import TextStream
 
 IDLE_SECONDS = 0.02
+EXPIRY_SECONDS = 1.0
 FinishReason = Literal["stop", "length", "cancelled", "timeout", "failed"]
 
 
@@ -26,6 +27,7 @@ class EngineStoppedError(RuntimeError):
 class Output:
     text: str
     generated_tokens: int
+    reused_tokens: int = 0
     finish_reason: FinishReason | None = None
 
 
@@ -64,6 +66,7 @@ class Engine:
         self._changed = threading.Condition()
         self._stopping = False
         self._thread: threading.Thread | None = None
+        self._next_expiry = 0.0
         self.steps = 0
 
     def submit(
@@ -73,9 +76,10 @@ class Engine:
         sampling: SamplingSettings,
         text_stream: TextStream,
         deliver: Callable[[Output], None],
+        scope: str = "",
     ) -> Ticket:
         validate_request(self._spec, prompt_ids, max_new_tokens, self._settings.max_sequence_tokens)
-        sequence = ScheduledSequence(list(prompt_ids), max_new_tokens, sampling, text_stream)
+        sequence = ScheduledSequence(list(prompt_ids), max_new_tokens, sampling, text_stream, scope)
         with self._changed:
             if self._stopping:
                 raise EngineStoppedError("the engine is stopping")
@@ -104,10 +108,11 @@ class Engine:
             return
         ticket.finish_reason = reason
         ticket.pending_events += 1
-        output = Output(text, ticket.sequence.generated_tokens, reason)
+        sequence = ticket.sequence
+        output = Output(text, sequence.generated_tokens, sequence.reused_tokens, reason)
         if reason is not None:
-            self._scheduler.remove(ticket.sequence)
-            del self._tickets[ticket.sequence]
+            self._scheduler.remove(sequence)
+            del self._tickets[sequence]
         ticket.deliver(output)
 
     def _end_expired(self, now: float) -> None:
@@ -135,7 +140,10 @@ class Engine:
         finished_prompt = chunk.reaches_the_end
         sequence.fed_tokens += chunk.tokens
         ticket = self._tickets.get(sequence)
-        if ticket is None or not finished_prompt:
+        if ticket is None:
+            return
+        sequence.cache.publish()
+        if not finished_prompt:
             return
         token = choose_token(
             masked(logits, self._mapped_tokens)[0],
@@ -155,9 +163,24 @@ class Engine:
         if text or reason:
             self._emit(ticket, text, reason)
 
+    def _drop_old_prefixes(self, now: float) -> None:
+        if now >= self._next_expiry:
+            most_idle = self._settings.serving.prefix_idle_seconds
+            self.storage.drop_idle(most_idle)
+            self._next_expiry = now + min(EXPIRY_SECONDS, most_idle)
+
+    def _seconds_until_work(self) -> float | None:
+        if self._tickets:
+            return IDLE_SECONDS
+        if self.storage.usage().idle_pages:
+            return min(self._settings.serving.prefix_idle_seconds, threading.TIMEOUT_MAX)
+        return None
+
     def step(self) -> bool:
         with self._changed:
-            self._end_expired(self._clock())
+            now = self._clock()
+            self._end_expired(now)
+            self._drop_old_prefixes(now)
             chunks = self._scheduler.plan()
         if not chunks:
             return False
@@ -189,7 +212,7 @@ class Engine:
                     if self._stopping:
                         break
                     if not worked:
-                        self._changed.wait(IDLE_SECONDS if self._tickets else None)
+                        self._changed.wait(self._seconds_until_work())
         except BaseException:
             self._end_all("failed")
             raise

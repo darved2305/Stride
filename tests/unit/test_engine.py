@@ -102,7 +102,9 @@ def test_concurrent_requests_match_running_alone(toy_spec, backend, make_engine)
         assert collector.reason == events[-1].finish_reason
         assert collector.outputs[-1].generated_tokens == len(events)
     usage = engine.storage.usage()
-    assert usage.free_pages == usage.capacity_pages
+    assert usage.free_pages + usage.idle_pages == usage.capacity_pages
+    assert engine.storage.drop_idle(0) == usage.idle_pages
+    assert engine.storage.usage().free_pages == usage.capacity_pages
 
 
 def test_stop_string_ends_one_request_only(make_engine):

@@ -213,7 +213,7 @@ std::vector<float> Model::forward(std::span<const std::int64_t> ids, SequenceCac
         }
     }
 
-    cache.begin_step(rows);
+    cache.begin_step(ids);
     try {
         std::vector<float> logits = run(ids, cache, record, logit_rows);
         cache.finish_step(true);

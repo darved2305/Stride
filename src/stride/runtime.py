@@ -28,6 +28,10 @@ class Cache(Protocol):
     def truncate(self, tokens: int) -> None: ...
 
 
+class PagedCache(Cache, Protocol):
+    def publish(self) -> None: ...
+
+
 @dataclass(frozen=True)
 class BatchItem:
     ids: Sequence[int]
@@ -36,7 +40,13 @@ class BatchItem:
 
 
 class PagedStorage(Protocol):
-    def open(self, most_tokens: int) -> Cache | None: ...
+    def open(self, most_tokens: int) -> PagedCache | None: ...
+
+    def open_shared(
+        self, most_tokens: int, prompt: Sequence[int], scope: str
+    ) -> PagedCache | None: ...
+
+    def drop_idle(self, idle_seconds: float) -> int: ...
 
     def usage(self): ...
 

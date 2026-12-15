@@ -272,3 +272,12 @@ def test_model_list_and_health(client, engine):
     engine.stop()
     assert client.get("/readyz").status_code == 503
     assert client.post("/v1/chat/completions", json=chat()).status_code == 503
+
+
+def test_usage_reports_reused_prompt_tokens(client, engine):
+    text = "the same long question"
+    first, second = (client.post("/v1/chat/completions", json=chat(text)).json() for _ in range(2))
+    assert first["usage"]["prompt_tokens_details"] == {"cached_tokens": 0}
+    assert second["usage"]["prompt_tokens_details"] == {"cached_tokens": 16}
+    assert first["choices"] == second["choices"]
+    assert engine.storage.usage().held_pages == 0

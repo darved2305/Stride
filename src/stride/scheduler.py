@@ -1,7 +1,7 @@
 from collections import deque
 from dataclasses import dataclass, field
 
-from stride.runtime import BatchItem, Cache, PagedStorage
+from stride.runtime import BatchItem, PagedCache, PagedStorage
 from stride.sampling import SamplingSettings
 from stride.settings import ServingSettings
 from stride.text import TextStream
@@ -17,9 +17,11 @@ class Sequence:
     max_new_tokens: int
     sampling: SamplingSettings
     text_stream: TextStream
+    scope: str = ""
     prompt_tokens: int = field(init=False)
     fed_tokens: int = 0
-    cache: Cache | None = None
+    reused_tokens: int = 0
+    cache: PagedCache | None = None
     paused: bool = False
 
     def __post_init__(self):
@@ -77,13 +79,21 @@ class Scheduler:
             self.waiting.remove(sequence)
         sequence.cache = None
 
+    def open_cache(self, sequence: Sequence) -> PagedCache | None:
+        if not self._settings.prefix_sharing:
+            return self._storage.open(sequence.most_cached_tokens)
+        return self._storage.open_shared(
+            sequence.most_cached_tokens, sequence.history, sequence.scope
+        )
+
     def admit(self) -> None:
         while self.waiting and len(self.active) < self._settings.most_active:
-            cache = self._storage.open(self.waiting[0].most_cached_tokens)
+            cache = self.open_cache(self.waiting[0])
             if cache is None:
                 return
             sequence = self.waiting.popleft()
             sequence.cache = cache
+            sequence.fed_tokens = sequence.reused_tokens = cache.committed_tokens
             self.active.append(sequence)
 
     def plan(self) -> list[Chunk]:

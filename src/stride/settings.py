@@ -94,6 +94,8 @@ class ServingSettings:
     stalled_seconds: float = 2.0
     queue_seconds: float = 30.0
     request_seconds: float = 120.0
+    prefix_sharing: bool = True
+    prefix_idle_seconds: float = 600.0
 
     def __post_init__(self):
         require_positive_integers(
@@ -114,7 +116,14 @@ class ServingSettings:
             raise SettingsError("rows_per_step must exceed most_active")
         if self.default_new_tokens > self.most_new_tokens:
             raise SettingsError("default_new_tokens must not exceed most_new_tokens")
-        for name in ("stalled_seconds", "queue_seconds", "request_seconds"):
+        if type(self.prefix_sharing) is not bool:
+            raise SettingsError("prefix_sharing must be true or false")
+        for name in (
+            "stalled_seconds",
+            "queue_seconds",
+            "request_seconds",
+            "prefix_idle_seconds",
+        ):
             value = getattr(self, name)
             if type(value) not in (int, float) or not 0 < value < float("inf"):
                 raise SettingsError(f"{name} must be a positive number")

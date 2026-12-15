@@ -121,6 +121,13 @@ py::object forward(Model& model, const IdArray& ids, Cache& cache, const py::obj
     return score<Model, Cache>(model, ids, cache, record, 1)[py::int_(0)];
 }
 
+template <typename Storage>
+auto open_shared(Storage& storage, std::size_t most_tokens,
+                 const std::vector<std::int64_t>& prompt, const std::string& scope) {
+    const py::gil_scoped_release release;
+    return storage.open_shared(most_tokens, prompt, scope);
+}
+
 void project(const std::string& kernels, const FloatArray& x, const FloatArray& weight,
              FloatArray y) {
     if (x.ndim() != 2 || weight.ndim() != 2 || y.ndim() != 2) {
@@ -219,6 +226,7 @@ void bind_metal(py::module_& module) {
         });
 
     py::class_<KeyValueCache>(module, "MetalKeyValueCache")
+        .def("publish", &KeyValueCache::publish, py::call_guard<py::gil_scoped_release>())
         .def("truncate", &KeyValueCache::truncate, py::arg("tokens"),
              py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("committed_tokens", &KeyValueCache::committed_tokens)
@@ -227,6 +235,10 @@ void bind_metal(py::module_& module) {
 
     py::class_<PagedStorage>(module, "MetalPagedStorage")
         .def("open", &PagedStorage::open, py::arg("most_tokens"), py::keep_alive<0, 1>())
+        .def("open_shared", &open_shared<PagedStorage>, py::arg("most_tokens"),
+             py::arg("prompt"), py::arg("scope"), py::keep_alive<0, 1>())
+        .def("drop_idle", &PagedStorage::drop_idle, py::arg("idle_seconds"),
+             py::call_guard<py::gil_scoped_release>())
         .def("usage", &PagedStorage::usage)
         .def("contents",
              [](const PagedStorage& storage) {
@@ -312,9 +324,11 @@ PYBIND11_MODULE(_native, module) {
         .def_readonly("held_pages", &stride::PoolUsage::held_pages)
         .def_readonly("draining_pages", &stride::PoolUsage::draining_pages)
         .def_readonly("unscrubbed_pages", &stride::PoolUsage::unscrubbed_pages)
-        .def_readonly("most_used_pages", &stride::PoolUsage::most_used_pages);
+        .def_readonly("most_used_pages", &stride::PoolUsage::most_used_pages)
+        .def_readonly("idle_pages", &stride::PoolUsage::idle_pages);
 
-    py::class_<stride::PagedCache, stride::SequenceCache>(module, "PagedCache");
+    py::class_<stride::PagedCache, stride::SequenceCache>(module, "PagedCache")
+        .def("publish", &stride::PagedCache::publish, py::call_guard<py::gil_scoped_release>());
 
     py::class_<stride::PagedStorage, std::shared_ptr<stride::PagedStorage>>(module,
                                                                            "PagedStorage")
@@ -325,6 +339,10 @@ PYBIND11_MODULE(_native, module) {
              }),
              py::arg("spec"), py::arg("capacity_pages"), py::arg("tokens_per_page"))
         .def("open", &stride::PagedStorage::open, py::arg("most_tokens"))
+        .def("open_shared", &open_shared<stride::PagedStorage>, py::arg("most_tokens"),
+             py::arg("prompt"), py::arg("scope"))
+        .def("drop_idle", &stride::PagedStorage::drop_idle, py::arg("idle_seconds"),
+             py::call_guard<py::gil_scoped_release>())
         .def("usage", &stride::PagedStorage::usage)
         .def_property_readonly("storage_bytes", &stride::PagedStorage::storage_bytes);
 
