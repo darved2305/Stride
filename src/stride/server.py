@@ -5,6 +5,7 @@ import math
 import sys
 import time
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Annotated, Literal
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -109,8 +110,9 @@ def error_response(error: ApiError) -> JSONResponse:
 
 
 class KeyCheck:
-    def __init__(self, app: ASGIApp, tenants: dict[str, Tenant]):
+    def __init__(self, app: ASGIApp, tenants: dict[str, Tenant], refused: Counter[str]):
         self._app = app
+        self._refused = refused
         self._tenants = tenants
 
     def find_tenant(self, scope: Scope) -> Tenant | None:
@@ -127,6 +129,7 @@ class KeyCheck:
                 error = ApiError(
                     401, "invalid_api_key", "a valid API key is needed", needs_key=True
                 )
+                self._refused[error.code] += 1
                 await error_response(error)(scope, receive, send)
                 return
             scope.setdefault("state", {})["tenant"] = tenant
@@ -134,8 +137,9 @@ class KeyCheck:
 
 
 class BodyLimit:
-    def __init__(self, app: ASGIApp, most_bytes: int):
+    def __init__(self, app: ASGIApp, most_bytes: int, refused: Counter[str]):
         self._app = app
+        self._refused = refused
         self._most_bytes = most_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -152,6 +156,7 @@ class BodyLimit:
             more = message.get("more_body", False)
             if len(body) > self._most_bytes:
                 error = ApiError(413, "body_too_large", f"body exceeds {self._most_bytes} bytes")
+                self._refused[error.code] += 1
                 await error_response(error)(scope, receive, send)
                 return
         delivered = False
@@ -205,6 +210,7 @@ class Service:
         self.codec = codec
         self.model = model
         self.settings = settings
+        self.refused: Counter[str] = Counter()
         self._tokenizers = asyncio.Semaphore(MOST_TOKENIZERS)
 
     async def start(
@@ -375,23 +381,30 @@ def create_app(service: Service, tenants: dict[str, Tenant] | None = None) -> Fa
             await asyncio.to_thread(service.engine.stop)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(BodyLimit, most_bytes=service.settings.max_prompt_bytes)
+    app.add_middleware(
+        BodyLimit, most_bytes=service.settings.max_prompt_bytes, refused=service.refused
+    )
     if tenants is not None:
-        app.add_middleware(KeyCheck, tenants=tenants)
+        app.add_middleware(KeyCheck, tenants=tenants, refused=service.refused)
 
     @app.exception_handler(ApiError)
     async def api_error(request: Request, error: ApiError) -> JSONResponse:
+        service.refused[error.code] += 1
         return error_response(error)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_body(request: Request, error: RequestValidationError) -> JSONResponse:
         first = error.errors()[0]
         where = ".".join(str(part) for part in first["loc"][1:]) or "body"
-        return error_response(ApiError(400, "invalid_request", f"{where}: {first['msg']}"))
+        return await api_error(
+            request, ApiError(400, "invalid_request", f"{where}: {first['msg']}")
+        )
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, error: HTTPException) -> JSONResponse:
-        return error_response(ApiError(error.status_code, "http_error", str(error.detail)))
+        return await api_error(
+            request, ApiError(error.status_code, "http_error", str(error.detail))
+        )
 
     async def respond(request: Request, body: GenerationBody, text: str | list[dict], chat: bool):
         generation = await service.start(body, text, getattr(request.state, "tenant", ANONYMOUS))
@@ -418,6 +431,12 @@ def create_app(service: Service, tenants: dict[str, Tenant] | None = None) -> Fa
     async def models() -> dict:
         entry = {"id": service.model, "object": "model", "created": 0, "owned_by": "stride"}
         return {"object": "list", "data": [entry]}
+
+    @app.get("/metrics")
+    async def metrics() -> PlainTextResponse:
+        return PlainTextResponse(
+            service.engine.describe(service.refused), media_type="text/plain; version=0.0.4"
+        )
 
     @app.get("/livez")
     async def alive() -> dict:

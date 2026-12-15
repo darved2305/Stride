@@ -1,12 +1,14 @@
 import itertools
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from stride.config import ModelSpec
 from stride.generation import masked, validate_request
+from stride.metrics import EngineMetrics, render_metrics
 from stride.runtime import Backend
 from stride.sampling import SamplingSettings, choose_token
 from stride.scheduler import Chunk, Scheduler
@@ -69,7 +71,7 @@ class Engine:
         self._thread: threading.Thread | None = None
         self._next_expiry = 0.0
         self._budgets: dict[str, TokenBudget] = {}
-        self.steps = 0
+        self.metrics = EngineMetrics()
 
     def submit(
         self,
@@ -131,6 +133,11 @@ class Engine:
         with self._changed:
             return len(self._scheduler.active), len(self._scheduler.waiting)
 
+    def describe(self, refused: Counter[str]) -> str:
+        with self._changed:
+            active, waiting = len(self._scheduler.active), len(self._scheduler.waiting)
+            return render_metrics(self.metrics, refused, active, waiting, self.storage.usage())
+
     def _emit(self, ticket: Ticket, text: str, reason: FinishReason | None) -> None:
         if ticket.finish_reason is not None:
             return
@@ -140,6 +147,7 @@ class Engine:
         output = Output(text, sequence.generated_tokens, sequence.reused_tokens, reason)
         if reason is not None:
             self._return_unused_tokens(sequence)
+            self.metrics.finished[reason] += 1
             self._scheduler.remove(sequence)
             del self._tickets[sequence]
         ticket.deliver(output)
@@ -167,6 +175,10 @@ class Engine:
     def _advance(self, chunk: Chunk, logits) -> None:
         sequence = chunk.sequence
         self._scheduler.charge(chunk)
+        if not sequence.generated_tokens:
+            self.metrics.tokens["prompt"] += chunk.tokens
+            if sequence.fed_tokens == sequence.reused_tokens:
+                self.metrics.tokens["reused"] += sequence.reused_tokens
         finished_prompt = chunk.reaches_the_end
         sequence.fed_tokens += chunk.tokens
         ticket = self._tickets.get(sequence)
@@ -182,6 +194,9 @@ class Engine:
             sequence.generated_tokens,
         )
         sequence.history.append(token)
+        self.metrics.tokens["generated"] += 1
+        if sequence.generated_tokens == 1:
+            self.metrics.first_token.add(self._clock() - ticket.submitted)
         text = sequence.text_stream.push(token)
         reason = None
         if token in self._spec.stop_ids or sequence.text_stream.stopped:
@@ -223,7 +238,7 @@ class Engine:
                         self._emit(ticket, "", "failed")
             return True
         with self._changed:
-            self.steps += 1
+            self.metrics.steps += 1
             for chunk, logits in zip(chunks, results, strict=True):
                 self._advance(chunk, logits)
         return True

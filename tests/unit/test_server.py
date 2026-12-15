@@ -8,6 +8,7 @@ import httpx
 import pytest
 import uvicorn
 
+from bench.soak import parse_metrics
 from stride.engine import Engine
 from stride.keys import digest
 from stride.runtime import open_backend
@@ -328,7 +329,7 @@ def test_requests_without_a_valid_key_are_refused(locked_client, engine, headers
         assert response.status_code == 401
         assert response.headers["www-authenticate"] == "Bearer"
         assert response.json()["error"]["code"] == "invalid_api_key"
-    assert engine.steps == 0
+    assert engine.metrics.steps == 0
 
 
 def test_refusal_comes_before_the_body_is_checked(locked_client):
@@ -346,6 +347,14 @@ def test_each_key_only_reuses_its_own_prompts(locked_client):
         return reply.json()["usage"]["prompt_tokens_details"]["cached_tokens"]
 
     assert [reused(key) for key in ("key-a", "key-b", "key-a", "key-b")] == [0, 0, 16, 16]
+
+
+def test_metrics_need_a_key_and_count_refusals(locked_client):
+    assert locked_client.get("/metrics").status_code == 401
+    response = locked_client.get("/metrics", headers={"Authorization": "Bearer key-a"})
+    values = parse_metrics(response.text)
+    assert values['stride_requests_refused_total{code="invalid_api_key"}'] == 1
+    assert "key-a" not in response.text
 
 
 def test_health_checks_need_no_key(locked_client):
@@ -375,3 +384,36 @@ def test_limits_of_a_key_are_reported(locked_client, slow_backend):
     assert refused.status_code == 429
     assert refused.json()["error"]["code"] == "rate_limited"
     assert 1 <= int(refused.headers["retry-after"]) <= 60
+
+
+def test_metrics_count_requests_and_tokens(client, slow_backend):
+    def metrics():
+        response = client.get("/metrics")
+        assert response.headers["content-type"].startswith("text/plain; version=0.0.4")
+        return parse_metrics(response.text)
+
+    assert metrics()["stride_steps_total"] == 0
+    replies = [
+        client.post("/v1/chat/completions", json=chat("the same long question")).json()
+        for _ in range(2)
+    ]
+    assert client.post("/v1/chat/completions", json=chat(max_tokens=51)).status_code == 422
+    assert client.post("/v1/chat/completions", json=chat(max_tokens=0)).status_code == 400
+    assert client.get("/missing").status_code == 404
+    assert client.post("/v1/completions", content=b" " * 5000).status_code == 413
+    values = metrics()
+    generated = sum(reply["usage"]["completion_tokens"] for reply in replies)
+    finished = sum(
+        count for name, count in values.items() if name.startswith("stride_requests_finished")
+    )
+    assert finished == 2
+    assert values['stride_tokens_total{kind="prompt"}'] == 22 + 6
+    assert values['stride_tokens_total{kind="reused"}'] == 16
+    assert values['stride_tokens_total{kind="generated"}'] == generated
+    for code in ("too_many_tokens", "invalid_request", "http_error", "body_too_large"):
+        assert values[f'stride_requests_refused_total{{code="{code}"}}'] == 1
+    assert values["stride_first_token_seconds_count"] == 2
+    assert values['stride_first_token_seconds_bucket{le="+Inf"}'] == 2
+    assert values['stride_requests_open{state="active"}'] == 0
+    assert values['stride_pages{state="held"}'] == 0
+    assert values['stride_pages{state="free"}'] + values['stride_pages{state="idle"}'] == 16

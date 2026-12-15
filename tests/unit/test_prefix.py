@@ -147,6 +147,16 @@ def test_scopes_do_not_share(toy_spec, backend):
     assert run(engine, ids, scope="a")[1].reused_tokens == 16
 
 
+def test_reused_tokens_are_counted_once_per_request(toy_spec, backend):
+    engine = make_engine(toy_spec, backend, prompt_rows_per_request=3)
+    ids = list(range(20))
+    run(engine, ids[:9], 2)
+    _, last = run(engine, ids, 2)
+    assert last.reused_tokens == 8
+    assert engine.metrics.tokens["reused"] == 8
+    assert engine.metrics.tokens["prompt"] == 9 + 12
+
+
 def test_a_running_request_shares_its_prompt(toy_spec, backend):
     engine = make_engine(toy_spec, backend)
     ids = list(range(20))
