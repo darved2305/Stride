@@ -27,6 +27,7 @@ struct Tuning {
     std::size_t direct_projection_rows;
     std::size_t direct_projection_rows_int8;
     std::size_t direct_attention_rows;
+    std::size_t direct_gate_rows;
     std::size_t prompt_attention_rows;
     std::size_t prompt_attention_keys;
     double working_set_fraction;
@@ -133,6 +134,7 @@ public:
     bool profiling() const;
     bool fused_prompt_attention() const;
     bool accelerated_prompt_attention() const;
+    bool fused_gate() const;
     void set_profiling(bool enabled);
 
 private:

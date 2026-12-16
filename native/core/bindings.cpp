@@ -292,7 +292,8 @@ void bind_metal(py::module_& module) {
                      count("prompt_rows_per_submission"), count("attention_score_bytes"),
                      count("decode_threads_per_head"), count("quantized_group"), count("direct_rows"),
                      count("direct_projection_rows"), count("direct_projection_rows_int8"),
-                     count("direct_attention_rows"), count("prompt_attention_rows"),
+                     count("direct_attention_rows"), count("direct_gate_rows"),
+                     count("prompt_attention_rows"),
                      count("prompt_attention_keys"),
                      tuning.attr("working_set_fraction").cast<double>(),
                      tuning.attr("matrix_accelerators").cast<bool>()};
@@ -318,7 +319,8 @@ void bind_metal(py::module_& module) {
         .def_property("profiling", &Model::profiling, &Model::set_profiling)
         .def_property_readonly("fused_prompt_attention", &Model::fused_prompt_attention)
         .def_property_readonly("accelerated_prompt_attention",
-                               &Model::accelerated_prompt_attention);
+                               &Model::accelerated_prompt_attention)
+        .def_property_readonly("fused_gate", &Model::fused_gate);
 }
 #endif
 

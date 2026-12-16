@@ -30,6 +30,10 @@ constexpr std::size_t kAcceleratedTileSide = 16;
 constexpr std::size_t kAcceleratedKeyStep = 2 * kAcceleratedTileSide;
 constexpr double kExactProductTolerance = 1e-6;
 constexpr double kRelaxedProductTolerance = 1e-3;
+constexpr double kGatedTolerance = 2e-3;
+constexpr std::size_t kGateSide = 32;
+constexpr std::size_t kGateGroups = 4;
+constexpr std::size_t kGateWeightBytes = 2 * kGateSide * (kGateSide + 8) * 2;
 constexpr std::size_t kMaxRowsPerKernel = 8;
 constexpr float kLargestInt8 = 127;
 constexpr NSUInteger kPageTableIndex = 6;
@@ -37,6 +41,12 @@ constexpr int kScrubbedByte = 0xFF;
 constexpr std::uint32_t kEveryLayerFinite = std::numeric_limits<std::uint32_t>::max();
 
 struct ProjectionShape {
+    std::uint32_t inputs;
+    std::uint32_t outputs;
+};
+
+struct GatedShape {
+    std::uint32_t rows;
     std::uint32_t inputs;
     std::uint32_t outputs;
 };
@@ -255,6 +265,7 @@ namespace {
 struct DirectRows {
     std::size_t projection;
     std::size_t attention;
+    std::size_t gate;
 };
 
 struct CacheKernels {
@@ -281,6 +292,8 @@ struct Model::State {
     CacheKernels build_cache_kernels(std::size_t tokens_per_page) const;
     std::size_t prompt_attention_threads(const CacheKernels& kernels) const;
     void prepare_accelerated_attention(MTLCompileOptions* options);
+    void prepare_gated_projection();
+    bool fuses_gate(std::size_t rows) const;
     void prepare(std::size_t rows, std::size_t visible_tokens);
     void prepare_inputs(std::size_t rows, std::size_t pages);
     Tensor slot(std::size_t index, std::size_t rows, std::size_t columns) const;
@@ -310,6 +323,7 @@ struct Model::State {
     std::size_t prompt_attention_bytes = 0;
     bool fused_prompt_attention = false;
     bool accelerated_prompt_attention = false;
+    id<MTLComputePipelineState> project_gated = nil;
     id<MTLComputePipelineState> split_queries;
     id<MTLComputePipelineState> causal_weights;
     id<MTLComputePipelineState> join_heads;
@@ -469,16 +483,16 @@ std::size_t heads_per_tile(const ModelShape& shape, const Tuning& tuning, std::s
 
 DirectRows direct_rows(const Tuning& tuning, Precision precision, bool same_as_single_steps) {
     if (same_as_single_steps) {
-        return {tuning.direct_rows, tuning.direct_rows};
+        return {tuning.direct_rows, tuning.direct_rows, tuning.direct_rows};
     }
     return {precision == Precision::int8 ? tuning.direct_projection_rows_int8
                                          : tuning.direct_projection_rows,
-            tuning.direct_attention_rows};
+            tuning.direct_attention_rows, tuning.direct_gate_rows};
 }
 
 ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, Precision precision,
-                       bool fused_attention, const DirectRows& direct, std::size_t rows,
-                       std::size_t visible_tokens) {
+                       bool fused_attention, bool fused_gate, const DirectRows& direct,
+                       std::size_t rows, std::size_t visible_tokens) {
     const std::size_t channels = checked_product(rows, shape.channels);
     const std::size_t kv_channels = checked_product(rows, shape.kv_channels());
     const std::size_t intermediate =
@@ -500,8 +514,8 @@ ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, Precision 
     lifetimes[kV] = {kv_channels, kProjectQkv, kAppend};
     lifetimes[kAttended] = {channels, kAttend, kProjectAttention};
     lifetimes[kAttentionOutput] = {channels, kProjectAttention, kAddAttention};
-    lifetimes[kMlpInput] = {channels, kPostAttentionNorm, kProjectGateUp};
-    lifetimes[kGateUp] = {2 * intermediate, kProjectGateUp, kActivate};
+    lifetimes[kMlpInput] = {channels, kPostAttentionNorm, kActivate};
+    lifetimes[kGateUp] = {fused_gate ? 0 : 2 * intermediate, kProjectGateUp, kActivate};
     lifetimes[kActivated] = {intermediate, kActivate, kProjectDown};
     lifetimes[kMlpOutput] = {channels, kProjectDown, kAddMlp};
     lifetimes[kQueryHeads] = {batched_channels, kAttend, kAttend};
@@ -512,7 +526,9 @@ ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, Precision 
     lifetimes[kAttendedHeads] = {batched_channels, kAttend, kAttend};
     if (precision == Precision::int8 && rows > direct.projection) {
         const std::size_t largest_matrix =
-            checked_product(shape.channels, std::max(shape.channels, 2 * shape.intermediate_channels));
+            checked_product(shape.channels,
+                            std::max(shape.channels,
+                                     (fused_gate ? 1 : 2) * shape.intermediate_channels));
         lifetimes[kExpandedWeight] = {(largest_matrix + 1) / 2, kInputNorm, kFinal};
     }
     return plan_arena(lifetimes);
@@ -535,7 +551,7 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
         tuning.decode_threads_per_head == 0 || tuning.quantized_group == 0 ||
         tuning.quantized_group % 4 != 0 || tuning.direct_rows == 0 ||
         tuning.direct_projection_rows == 0 || tuning.direct_projection_rows_int8 == 0 ||
-        tuning.direct_attention_rows == 0 ||
+        tuning.direct_attention_rows == 0 || tuning.direct_gate_rows == 0 ||
         tuning.prompt_attention_rows == 0 || tuning.prompt_attention_rows % kMatrixSide != 0 ||
         tuning.prompt_attention_keys == 0 || tuning.prompt_attention_keys % kMatrixSide != 0 || !(tuning.working_set_fraction > 0) ||
         tuning.working_set_fraction > 1) {
@@ -576,6 +592,7 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     }
     rotate = pipeline(@"rotate");
     prepare_accelerated_attention(options);
+    prepare_gated_projection();
     contiguous_kernels = build_cache_kernels(0);
     const std::size_t width = shape.head_width();
     prompt_attention_bytes =
@@ -773,6 +790,113 @@ void Model::State::prepare_accelerated_attention(MTLCompileOptions* options) {
 #endif
 }
 
+void encode_gated_projection(id<MTLComputeCommandEncoder> encoder,
+                             const Tensor& x, const Tensor& gate_up, const Tensor& activated) {
+    const bool quantized = gate_up.scales != nil;
+    const std::size_t outputs = gate_up.rows / 2;
+    const std::size_t groups = quantized ? kGateGroups : 1;
+    const std::size_t block_rows = groups * kGateSide;
+    bind(encoder, {x, gate_up, activated});
+    bind_value(encoder, GatedShape{narrow(x.rows), narrow(x.columns), narrow(outputs)}, 3);
+    if (quantized) {
+        [encoder setBuffer:gate_up.scales offset:0 atIndex:4];
+        [encoder setThreadgroupMemoryLength:kGateWeightBytes atIndex:0];
+    }
+    [encoder dispatchThreadgroups:MTLSizeMake((outputs + kGateSide - 1) / kGateSide,
+                                              (x.rows + block_rows - 1) / block_rows, 1)
+            threadsPerThreadgroup:MTLSizeMake(groups * kMatrixLanes, 1, 1)];
+}
+
+bool gated_projection_matches(id<MTLCommandQueue> queue, id<MTLComputePipelineState> kernel,
+                              bool quantized, std::size_t quantized_group) {
+    constexpr std::size_t rows = kGateGroups * kGateSide + 1;
+    constexpr std::size_t outputs = kGateSide + 5;
+    const std::size_t inputs = 2 * kGateSide;
+    const std::size_t scale_columns = (inputs + quantized_group - 1) / quantized_group;
+    const id<MTLDevice> device = queue.device;
+    const auto allocate = [&](std::size_t bytes) {
+        return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    };
+    const Tensor x{allocate(rows * inputs * sizeof(_Float16)), 0, rows, inputs};
+    const Tensor gate_up{allocate(2 * outputs * inputs * sizeof(_Float16)), 0, 2 * outputs, inputs,
+                         quantized ? allocate(2 * outputs * scale_columns * sizeof(_Float16)) : nil};
+    const Tensor activated{allocate(rows * outputs * sizeof(_Float16)), 0, rows, outputs};
+    auto* x_values = static_cast<_Float16*>(x.buffer.contents);
+    std::vector<double> weights(2 * outputs * inputs);
+    for (std::size_t index = 0; index < rows * inputs; ++index) {
+        x_values[index] = static_cast<_Float16>(static_cast<int>(index * 7 % 31) - 15) / 16;
+    }
+    for (std::size_t index = 0; index < weights.size(); ++index) {
+        const int code = static_cast<int>(index * 11 % 61) - 30;
+        if (quantized) {
+            const std::size_t scale = index / inputs * scale_columns + index % inputs / quantized_group;
+            auto& stored_scale = static_cast<_Float16*>(gate_up.scales.contents)[scale];
+            stored_scale = static_cast<_Float16>(1 + scale % 3) / 256;
+            static_cast<std::int8_t*>(gate_up.buffer.contents)[index] = static_cast<std::int8_t>(code);
+            weights[index] = static_cast<double>(code) * static_cast<double>(stored_scale);
+        } else {
+            weights[index] = static_cast<double>(code) / 256;
+            static_cast<_Float16*>(gate_up.buffer.contents)[index] = static_cast<_Float16>(weights[index]);
+        }
+    }
+    const id<MTLCommandBuffer> commands = [queue commandBuffer];
+    const id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:kernel];
+    encode_gated_projection(encoder, x, gate_up, activated);
+    [encoder endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted) {
+        return false;
+    }
+    const auto* actual = static_cast<const _Float16*>(activated.buffer.contents);
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto product = [&](std::size_t output) {
+            double total = 0;
+            for (std::size_t input = 0; input < inputs; ++input) {
+                total += static_cast<double>(x_values[row * inputs + input]) *
+                         weights[output * inputs + input];
+            }
+            return total;
+        };
+        for (std::size_t output = 0; output < outputs; ++output) {
+            const double gate = product(output);
+            const double expected = gate / (1 + std::exp(-gate)) * product(outputs + output);
+            if (!(std::fabs(static_cast<double>(actual[row * outputs + output]) - expected) <=
+                  kGatedTolerance * (std::fabs(expected) + 1))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void Model::State::prepare_gated_projection() {
+    const bool quantized = precision == Precision::int8;
+    if (accelerated_library == nil || precision == Precision::float32 ||
+        shape.channels % kGateSide != 0 ||
+        (quantized && tuning.quantized_group % kGateSide != 0) ||
+        device.maxThreadgroupMemoryLength < kGateWeightBytes) {
+        return;
+    }
+    id<MTLComputePipelineState> kernel = nil;
+    try {
+        kernel = build(accelerated_library, quantized ? @"project_gated_int8" : @"project_gated",
+                       1, 0);
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    if (kernel.threadExecutionWidth == kMatrixLanes &&
+        kernel.maxTotalThreadsPerThreadgroup >= kGateGroups * kMatrixLanes &&
+        gated_projection_matches(queue, kernel, quantized, tuning.quantized_group)) {
+        project_gated = kernel;
+    }
+}
+
+bool Model::State::fuses_gate(std::size_t rows) const {
+    return project_gated != nil && rows > direct.gate;
+}
+
 id<MTLComputePipelineState> Model::State::build(id<MTLLibrary> source, NSString* name,
                                                 std::uint32_t scored_rows,
                                                 std::uint32_t page_tokens) const {
@@ -815,8 +939,8 @@ std::size_t Model::State::prompt_attention_threads(const CacheKernels& kernels) 
 }
 
 void Model::State::prepare(std::size_t rows, std::size_t visible_tokens) {
-    plan = plan_scratch(shape, tuning, precision, fused_prompt_attention, direct, rows,
-                        visible_tokens);
+    plan = plan_scratch(shape, tuning, precision, fused_prompt_attention, fuses_gate(rows), direct,
+                        rows, visible_tokens);
     grow(scratch, checked_product(plan.capacity_elements, sizeof(float)));
 }
 
@@ -1023,6 +1147,10 @@ bool Model::accelerated_prompt_attention() const {
     return state_->accelerated_prompt_attention;
 }
 
+bool Model::fused_gate() const {
+    return state_->project_gated != nil;
+}
+
 bool Model::profiling() const {
     const std::scoped_lock lock(state_->in_use);
     return state_->profiling;
@@ -1151,6 +1279,21 @@ void encode_projection(State& state, Submission& submission, const Tensor& x, co
     encode_multiplication(state, submission, matrix(x, state.stored_element_bytes),
                           matrix(weight, state.stored_element_bytes), true,
                           matrix(y, output_bytes));
+}
+
+template <typename State>
+void encode_gate_then_activate(State& state, Submission& submission, const Tensor& x,
+                               const Tensor& weight, const Tensor& activated) {
+    const bool direct = projects_directly(state, x, weight);
+    const Tensor gate_up = state.slot(kGateUp, x.rows, weight.rows);
+    encode_projection(state, submission, x, weight, gate_up,
+                      direct ? sizeof(float) : state.stored_element_bytes);
+    const id<MTLComputePipelineState> silu =
+        direct ? state.silu_product : state.silu_product_stored;
+    const id<MTLComputeCommandEncoder> encoder = submission.compute(silu);
+    bind(encoder, {gate_up, activated});
+    bind_value(encoder, narrow(activated.columns), 2);
+    dispatch_elements(encoder, silu, activated.columns, activated.rows);
 }
 
 template <typename State>
@@ -1615,18 +1758,15 @@ std::vector<std::vector<float>> Model::forward_batch(std::span<const BatchEntry>
 
                 const Tensor mlp_input = state.slot(kMlpInput, rows, channels);
                 encode_norm(state, submission, hidden, weights.post_attention_norm, mlp_input);
-                const Tensor gate_up = state.slot(kGateUp, rows, 2 * shape.intermediate_channels);
-                const bool direct = projects_directly(state, mlp_input, weights.gate_up_weight);
-                encode_projection(state, submission, mlp_input, weights.gate_up_weight, gate_up,
-                                  direct ? sizeof(float) : state.stored_element_bytes);
-                const id<MTLComputePipelineState> silu =
-                    direct ? state.silu_product : state.silu_product_stored;
-                const id<MTLComputeCommandEncoder> activation = submission.compute(silu);
                 const Tensor activated =
                     state.slot(kActivated, rows, shape.intermediate_channels);
-                bind(activation, {gate_up, activated});
-                bind_value(activation, narrow(shape.intermediate_channels), 2);
-                dispatch_elements(activation, silu, shape.intermediate_channels, rows);
+                if (state.fuses_gate(rows)) {
+                    encode_gated_projection(submission.compute(state.project_gated), mlp_input,
+                                            weights.gate_up_weight, activated);
+                } else {
+                    encode_gate_then_activate(state, submission, mlp_input,
+                                              weights.gate_up_weight, activated);
+                }
                 const Tensor mlp_output = state.slot(kMlpOutput, rows, channels);
                 encode_projection(state, submission, activated, weights.down_weight, mlp_output);
                 observe("mlp_output", mlp_output);

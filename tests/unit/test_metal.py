@@ -255,6 +255,7 @@ def test_every_final_chunk_size_is_supported(
     assert error <= MAX_FP16_NORMALIZED_RMS
 
 
+@pytest.mark.parametrize("precision", ["metal", "metal-fp32", "metal-int8"])
 @pytest.mark.parametrize("cutoffs", [(1, 1), (1, 40), (40, 1), (8, 4)])
 @pytest.mark.parametrize("paged", [True, False])
 def test_short_prompts_match_the_reference_on_every_path(precision, cutoffs, paged):
@@ -300,6 +301,7 @@ def test_short_prompts_match_the_reference_on_every_path(precision, cutoffs, pag
         assert error(backend.forward([7], cache), after) <= 1.5 * baseline + 2e-4, rows
 
 
+@pytest.mark.parametrize("precision", ["metal", "metal-fp32", "metal-int8"])
 @pytest.mark.parametrize("paged", [True, False])
 def test_scoring_many_rows_is_bitwise_identical_to_single_steps(precision, paged):
     spec = ModelSpec(
@@ -327,7 +329,67 @@ def test_scoring_many_rows_is_bitwise_identical_to_single_steps(precision, paged
         np.testing.assert_array_equal(*(backend.forward([3], cache) for cache in caches))
 
 
-@pytest.mark.parametrize("field", ["projection_rows", "projection_rows_int8", "attention_rows"])
+def gated_model(channels=64, intermediate_channels=40):
+    spec = ModelSpec(
+        layers=2,
+        channels=channels,
+        intermediate_channels=intermediate_channels,
+        query_heads=2,
+        kv_heads=1,
+        vocabulary_rows=50,
+        max_positions=300,
+        norm_epsilon=1e-6,
+        rope_base=10000.0,
+        stop_ids=(),
+    )
+    return spec, random_model(spec)
+
+
+@pytest.mark.parametrize("precision", ["metal", "metal-fp32", "metal-int8"])
+def test_capable_gpus_fuse_the_gate(precision):
+    def fuses(channels=64, **changes):
+        backend = open_backend(precision, *gated_model(channels), GpuSettings(**changes))
+        return backend.model.fused_gate
+
+    spec, weights = gated_model()
+    if not open_backend(precision, spec, weights).model.device_info().matrix_accelerators:
+        pytest.skip("this GPU has no matrix accelerators")
+    assert fuses() == (precision != "metal-fp32")
+    assert not fuses(matrix_accelerators=False)
+    assert fuses(channels=192) == (precision != "metal-fp32")
+    assert not fuses(channels=80)
+    assert fuses(quantized_group=32) == (precision != "metal-fp32")
+    assert fuses(quantized_group=20) == (precision == "metal")
+
+
+@pytest.mark.parametrize("precision", ["metal", "metal-int8"])
+@pytest.mark.parametrize("intermediate_channels", [1, 31, 32, 33, 40, 100])
+@pytest.mark.parametrize(("channels", "group"), [(64, 32), (64, 128), (192, 96), (320, 128)])
+def test_fused_gate_matches_separate_steps(precision, intermediate_channels, channels, group):
+    spec, weights = gated_model(channels, intermediate_channels)
+    fused, separate = (
+        open_backend(
+            precision,
+            spec,
+            weights,
+            GpuSettings(direct_gate_rows=rows, quantized_group=group),
+        )
+        for rows in (1, 10_000)
+    )
+    if not fused.model.fused_gate:
+        pytest.skip("this GPU cannot fuse the gate")
+    ids = np.random.default_rng(0).integers(0, 50, 290)
+    for rows in (2, 16, 17, 31, 32, 33, 127, 128, 129, 290):
+        actual, expected = (
+            backend.forward(ids[:rows], backend.create_cache(290)) for backend in (fused, separate)
+        )
+        error = np.sqrt(np.mean((actual - expected) ** 2) / np.mean(expected**2))
+        assert error <= MAX_FP16_NORMALIZED_RMS, rows
+
+
+@pytest.mark.parametrize(
+    "field", ["projection_rows", "projection_rows_int8", "attention_rows", "gate_rows"]
+)
 def test_direct_cutoffs_must_be_positive(field):
     with pytest.raises(SettingsError, match=f"direct_{field}"):
         GpuSettings(**{f"direct_{field}": 0})

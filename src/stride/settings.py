@@ -25,6 +25,7 @@ class GpuSettings:
     direct_projection_rows: int = 8
     direct_projection_rows_int8: int = 40
     direct_attention_rows: int = 4
+    direct_gate_rows: int = 8
     prompt_attention_rows: int = 8
     prompt_attention_keys: int = 32
     working_set_fraction: float = 0.75
@@ -42,6 +43,7 @@ class GpuSettings:
                 "direct_projection_rows",
                 "direct_projection_rows_int8",
                 "direct_attention_rows",
+                "direct_gate_rows",
                 "prompt_attention_rows",
                 "prompt_attention_keys",
             ),
