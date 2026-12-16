@@ -49,7 +49,7 @@ def server(toy_spec, toy_weights):
     settings = RuntimeSettings(serving=serving)
     engine = Engine(toy_spec, backend, settings, 64)
     tenants = {digest(key): Tenant(key) for key in KEYS}
-    app = create_app(Service(engine, ToyCodec(), MODEL, settings), tenants)
+    app = create_app(Service(engine, ToyCodec(), MODEL, settings), lambda: tenants)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()

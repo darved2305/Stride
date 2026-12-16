@@ -114,12 +114,14 @@ class Engine:
             return None
         if tenant.name not in self._budgets:
             self._budgets[tenant.name] = TokenBudget(tenant.tokens_per_minute, now)
-        return self._budgets[tenant.name]
+        budget = self._budgets[tenant.name]
+        budget.change_rate(tenant.tokens_per_minute, now)
+        return budget
 
     def _return_unused_tokens(self, sequence: ScheduledSequence) -> None:
         now = self._clock()
-        budget = self._budget(sequence.tenant, now)
-        if budget is not None:
+        budget = self._budgets.get(sequence.tenant.name)
+        if budget is not None and sequence.tenant.tokens_per_minute is not None:
             unread = 0 if sequence.fed_tokens else sequence.prompt_tokens
             budget.give_back(unread + sequence.max_new_tokens - sequence.generated_tokens, now)
 

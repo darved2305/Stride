@@ -10,9 +10,9 @@ import uvicorn
 
 from bench.soak import parse_metrics
 from stride.engine import Engine
-from stride.keys import digest
+from stride.keys import KeyFile, add_key, digest
 from stride.runtime import open_backend
-from stride.server import Service, create_app
+from stride.server import RequestList, Service, create_app
 from stride.settings import RuntimeSettings, ServingSettings
 from stride.tenants import Tenant
 from stride.text import TextError
@@ -299,7 +299,7 @@ def test_usage_reports_reused_prompt_tokens(client, engine):
 
 @pytest.fixture
 def locked_client(engine):
-    with serve(engine, TENANTS) as connection:
+    with serve(engine, lambda: TENANTS) as connection:
         yield connection
 
 
@@ -417,3 +417,101 @@ def test_metrics_count_requests_and_tokens(client, slow_backend):
     assert values['stride_requests_open{state="active"}'] == 0
     assert values['stride_pages{state="held"}'] == 0
     assert values['stride_pages{state="free"}'] + values['stride_pages{state="idle"}'] == 16
+
+
+def test_a_stream_can_be_cancelled_by_its_id(client, engine, slow_backend):
+    body = long_chat(client, 50, stream=True)
+    slow_backend.delay = 0.02
+    with client.stream("POST", "/v1/chat/completions", json=body) as response:
+        request_id = response.headers["x-request-id"]
+        path = f"/v1/requests/{request_id}/cancel"
+        wait_until(lambda: engine.counts()[0] == 1)
+        with httpx.Client(base_url=client.base_url) as other:
+            first = other.post(path)
+        parts = events(response)
+    assert first.json() == {
+        "id": request_id,
+        "object": "request.cancellation",
+        "status": "cancelling",
+    }
+    assert json.loads(parts[0])["id"] == request_id
+    assert json.loads(parts[-1])["error"]["code"] == "cancelled"
+    assert len(parts) < 50
+    assert engine.counts() == (0, 0)
+    assert engine.storage.usage().held_pages == 0
+    assert [client.post(path).json()["status"] for _ in range(2)] == ["cancelled"] * 2
+
+
+def test_a_waiting_request_can_be_cancelled(client, engine, slow_backend):
+    body = long_chat(client, 40)
+    slow_backend.delay = 0.05
+    running = [
+        threading.Thread(target=client.post, args=("/v1/chat/completions",), kwargs={"json": body})
+        for _ in range(2)
+    ]
+    for thread in running:
+        thread.start()
+    wait_until(lambda: engine.counts() == (2, 0))
+    with client.stream("POST", "/v1/chat/completions", json=body | {"stream": True}) as response:
+        with httpx.Client(base_url=client.base_url) as other:
+            other.post(f"/v1/requests/{response.headers['x-request-id']}/cancel")
+        assert json.loads(events(response)[-1])["error"]["code"] == "cancelled"
+    assert engine.counts() == (2, 0)
+    slow_backend.delay = 0.0
+    for thread in running:
+        thread.join(20)
+
+
+def test_cancelling_a_finished_or_unknown_request(client):
+    reply = client.post("/v1/chat/completions", json=chat())
+    assert reply.headers["x-request-id"] == reply.json()["id"]
+    ended = client.post(f"/v1/requests/{reply.json()['id']}/cancel")
+    assert ended.json()["status"] == reply.json()["choices"][0]["finish_reason"]
+    for unknown in ("chatcmpl-0", "%00", "a" * 5000, "chatcmpl-é"):
+        response = client.post(f"/v1/requests/{unknown}/cancel")
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "request_not_found"
+
+
+def test_a_key_cannot_cancel_or_see_another_keys_request(locked_client, engine, slow_backend):
+    owner, stranger = ({"Authorization": f"Bearer key-{name}"} for name in "ab")
+    slow_backend.delay = 0.02
+    body = chat(stream=True, max_tokens=50)
+    with locked_client.stream("POST", "/v1/chat/completions", json=body, headers=owner) as response:
+        path = f"/v1/requests/{response.headers['x-request-id']}/cancel"
+        with httpx.Client(base_url=locked_client.base_url) as other:
+            while_open = other.post(path, headers=stranger)
+            assert other.post(path).status_code == 401
+        assert "error" not in json.loads(events(response)[-2])
+    after = locked_client.post(path, headers=stranger)
+    unknown = locked_client.post("/v1/requests/chatcmpl-0/cancel", headers=stranger)
+    assert while_open.status_code == after.status_code == unknown.status_code == 404
+    assert while_open.json() == after.json() == unknown.json()
+    assert locked_client.post(path, headers=owner).status_code == 200
+
+
+def test_only_recent_ended_requests_are_remembered():
+    requests = RequestList(most_ended=2)
+    for number in range(4):
+        requests.add(str(number), "a", None)
+        requests.end(str(number), "stop")
+    assert [requests.cancel(str(number), "a") for number in range(4)] == [None, None] + ["stop"] * 2
+
+
+def test_key_changes_apply_without_a_restart(engine, tmp_path):
+    path = tmp_path / "keys.json"
+    first = add_key(path, "ana")
+
+    def status(connection, key):
+        return connection.get("/v1/models", headers={"Authorization": f"Bearer {key}"}).status_code
+
+    with serve(engine, KeyFile(path).tenants) as connection:
+        assert status(connection, first) == 200
+        second = add_key(path, "ben")
+        assert status(connection, first) == status(connection, second) == 200
+        path.write_text(json.dumps({"ben": digest(second)}))
+        assert (status(connection, first), status(connection, second)) == (401, 200)
+        path.write_text("{")
+        assert (status(connection, first), status(connection, second)) == (401, 200)
+        path.unlink()
+        assert status(connection, second) == 200

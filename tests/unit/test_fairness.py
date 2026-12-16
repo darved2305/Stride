@@ -234,6 +234,17 @@ def test_open_requests_are_limited_per_tenant(toy_spec):
     assert not isinstance(full.value, TenantQueueFullError)
 
 
+def test_budget_keeps_what_was_used_when_its_rate_changes():
+    budget = TokenBudget(60, 0.0)
+    budget.take(50, 0.0)
+    budget.change_rate(600, 0.0)
+    assert budget.available(0.0) == 10
+    assert budget.available(1.0) == 20
+    budget.change_rate(6, 1.0)
+    assert budget.available(1.0) == 6
+    assert budget.available(1000.0) == 6
+
+
 def test_budget_refills_over_time_up_to_its_size():
     budget = TokenBudget(60, 100.0)
     budget.take(50, 100.0)
@@ -320,3 +331,22 @@ def test_allowances_are_separate_and_count_reused_prompts(toy_spec, toy_weights)
 def test_invalid_tenant_settings_are_rejected(values):
     with pytest.raises(ValueError, match="positive"):
         Tenant("a", **values)
+
+
+def test_a_new_rate_applies_to_the_next_request(toy_spec, toy_weights):
+    clock = Clock()
+    engine = make_engine(toy_spec, toy_weights, clock)
+    slow, fast = (Tenant("a", tokens_per_minute=rate) for rate in (20, 600))
+    submit(engine, slow)
+    finish(engine)
+    engine._budgets["a"].take(engine._budgets["a"].available(0.0), 0.0)
+    clock.now = 2.0
+    with pytest.raises(RateLimitError):
+        submit(engine, slow)
+    with pytest.raises(RateLimitError):
+        submit(engine, fast)
+    clock.now = 4.0
+    submit(engine, fast)
+    finish(engine)
+    with pytest.raises(ValueError, match="allowance"):
+        submit(engine, slow, 10, 11)

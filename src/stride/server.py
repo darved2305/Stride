@@ -5,8 +5,8 @@ import math
 import sys
 import time
 import uuid
-from collections import Counter
-from collections.abc import AsyncIterator
+from collections import Counter, OrderedDict
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
@@ -20,9 +20,9 @@ from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from stride.config import load_spec
-from stride.engine import Engine, EngineStoppedError, Output, Ticket
+from stride.engine import Engine, EngineStoppedError, FinishReason, Output, Ticket
 from stride.generation import RequestError
-from stride.keys import add_key, digest, load_keys
+from stride.keys import KeyFile, add_key, digest
 from stride.manifest import WEIGHTS_NAME, verify_snapshot
 from stride.runtime import BACKENDS, open_backend, read_weights
 from stride.sampling import SamplingSettings
@@ -37,6 +37,7 @@ MOST_MESSAGES = 128
 MOST_STOP_STRINGS = 4
 MOST_STOP_BYTES = 128
 MOST_TOKENIZERS = 2
+MOST_ENDED_REQUESTS = 1024
 SERVING_BACKENDS = tuple(name for name in BACKENDS if name != "numpy")
 STATUS_BY_REASON = {"timeout": 504, "failed": 500, "cancelled": 503}
 
@@ -110,7 +111,9 @@ def error_response(error: ApiError) -> JSONResponse:
 
 
 class KeyCheck:
-    def __init__(self, app: ASGIApp, tenants: dict[str, Tenant], refused: Counter[str]):
+    def __init__(
+        self, app: ASGIApp, tenants: Callable[[], dict[str, Tenant]], refused: Counter[str]
+    ):
         self._app = app
         self._refused = refused
         self._tenants = tenants
@@ -120,7 +123,7 @@ class KeyCheck:
         if len(values) != 1:
             return None
         scheme, _, key = values[0].decode("latin-1").partition(" ")
-        return self._tenants.get(digest(key.strip())) if scheme.lower() == "bearer" else None
+        return self._tenants().get(digest(key.strip())) if scheme.lower() == "bearer" else None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and scope["path"] not in OPEN_PATHS:
@@ -181,16 +184,22 @@ def stop_strings(stop: str | list[str] | None) -> tuple[str, ...]:
 
 
 class Generation:
-    def __init__(self, engine: Engine, prompt_tokens: int):
+    def __init__(self, engine: Engine, prompt_tokens: int, ended: Callable[[FinishReason], None]):
         self._engine = engine
         self._loop = asyncio.get_running_loop()
         self._outputs: asyncio.Queue[Output] = asyncio.Queue()
+        self._ended = ended
         self.prompt_tokens = prompt_tokens
         self.ticket: Ticket | None = None
 
     def deliver(self, output: Output) -> None:
         if not self._loop.is_closed():
-            self._loop.call_soon_threadsafe(self._outputs.put_nowait, output)
+            self._loop.call_soon_threadsafe(self._receive, output)
+
+    def _receive(self, output: Output) -> None:
+        if output.finish_reason is not None:
+            self._ended(output.finish_reason)
+        self._outputs.put_nowait(output)
 
     async def outputs(self) -> AsyncIterator[Output]:
         while True:
@@ -204,6 +213,30 @@ class Generation:
         self._engine.cancel(self.ticket)
 
 
+class RequestList:
+    def __init__(self, most_ended: int):
+        self._most_ended = most_ended
+        self._open: dict[str, tuple[str, Generation]] = {}
+        self._ended: OrderedDict[str, tuple[str, FinishReason]] = OrderedDict()
+
+    def add(self, request_id: str, owner: str, generation: Generation) -> None:
+        self._open[request_id] = (owner, generation)
+
+    def end(self, request_id: str, reason: FinishReason) -> None:
+        owner, _ = self._open.pop(request_id)
+        self._ended[request_id] = (owner, reason)
+        if len(self._ended) > self._most_ended:
+            self._ended.popitem(last=False)
+
+    def cancel(self, request_id: str, owner: str) -> str | None:
+        open_owner, generation = self._open.get(request_id, (None, None))
+        if generation is not None and open_owner == owner:
+            generation.cancel()
+            return "cancelling"
+        ended_owner, reason = self._ended.get(request_id, (None, None))
+        return reason if ended_owner == owner else None
+
+
 class Service:
     def __init__(self, engine: Engine, codec: TextCodec, model: str, settings: RuntimeSettings):
         self.engine = engine
@@ -211,10 +244,11 @@ class Service:
         self.model = model
         self.settings = settings
         self.refused: Counter[str] = Counter()
+        self.requests = RequestList(MOST_ENDED_REQUESTS)
         self._tokenizers = asyncio.Semaphore(MOST_TOKENIZERS)
 
     async def start(
-        self, body: GenerationBody, text: str | list[dict], tenant: Tenant
+        self, request_id: str, body: GenerationBody, text: str | list[dict], tenant: Tenant
     ) -> Generation:
         if body.model != self.model:
             raise ApiError(404, "model_not_found", f"this server only has {self.model}")
@@ -241,7 +275,9 @@ class Service:
         try:
             async with self._tokenizers:
                 prompt_ids = await asyncio.to_thread(encode)
-            generation = Generation(self.engine, len(prompt_ids))
+            generation = Generation(
+                self.engine, len(prompt_ids), lambda reason: self.requests.end(request_id, reason)
+            )
             generation.ticket = self.engine.submit(
                 prompt_ids,
                 max_tokens,
@@ -250,6 +286,7 @@ class Service:
                 generation.deliver,
                 tenant,
             )
+            self.requests.add(request_id, tenant.name, generation)
         except TextError as error:
             raise ApiError(400, "invalid_text", str(error)) from error
         except TenantQueueFullError as error:
@@ -281,8 +318,9 @@ def server_event(content: dict) -> str:
 class ReplyFormat:
     def __init__(self, chat: bool, model: str):
         self._chat = chat
+        self.request_id = f"{'chatcmpl' if chat else 'cmpl'}-{uuid.uuid4().hex}"
         self._identity = {
-            "id": f"{'chatcmpl' if chat else 'cmpl'}-{uuid.uuid4().hex}",
+            "id": self.request_id,
             "object": "chat.completion" if chat else "text_completion",
             "created": int(time.time()),
             "model": model,
@@ -371,7 +409,7 @@ async def whole_reply(request: Request, generation: Generation, reply: ReplyForm
         await asyncio.gather(collecting, leaving, return_exceptions=True)
 
 
-def create_app(service: Service, tenants: dict[str, Tenant] | None = None) -> FastAPI:
+def create_app(service: Service, tenants: Callable[[], dict[str, Tenant]] | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         service.engine.start()
@@ -406,16 +444,20 @@ def create_app(service: Service, tenants: dict[str, Tenant] | None = None) -> Fa
             request, ApiError(error.status_code, "http_error", str(error.detail))
         )
 
+    def tenant_of(request: Request) -> Tenant:
+        return getattr(request.state, "tenant", ANONYMOUS)
+
     async def respond(request: Request, body: GenerationBody, text: str | list[dict], chat: bool):
-        generation = await service.start(body, text, getattr(request.state, "tenant", ANONYMOUS))
         reply = ReplyFormat(chat, service.model)
+        generation = await service.start(reply.request_id, body, text, tenant_of(request))
+        headers = {"X-Request-Id": reply.request_id}
         if not body.stream:
-            return JSONResponse(await whole_reply(request, generation, reply))
+            return JSONResponse(await whole_reply(request, generation, reply), headers=headers)
         include_usage = body.stream_options is not None and body.stream_options.include_usage
         return StreamingResponse(
             stream_reply(generation, reply, include_usage),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers=headers | {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     @app.post("/v1/chat/completions")
@@ -426,6 +468,13 @@ def create_app(service: Service, tenants: dict[str, Tenant] | None = None) -> Fa
     @app.post("/v1/completions")
     async def completions(request: Request, body: CompletionBody):
         return await respond(request, body, body.prompt, False)
+
+    @app.post("/v1/requests/{request_id}/cancel")
+    async def cancel(request: Request, request_id: str) -> dict:
+        status = service.requests.cancel(request_id, tenant_of(request).name)
+        if status is None:
+            raise ApiError(404, "request_not_found", "no such request")
+        return {"id": request_id, "object": "request.cancellation", "status": status}
 
     @app.get("/v1/models")
     async def models() -> dict:
@@ -474,7 +523,7 @@ def main() -> int:
     if arguments.manifest is None:
         parser.error("--manifest is needed to serve")
     try:
-        tenants = None if arguments.keys is None else load_keys(arguments.keys)
+        tenants = None if arguments.keys is None else KeyFile(arguments.keys).tenants
         settings = load_settings(arguments.settings)
         directory = verify_snapshot(arguments.manifest)
         spec = load_spec(directory)

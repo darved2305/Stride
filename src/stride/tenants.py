@@ -41,6 +41,10 @@ class TokenBudget:
         self._updated = now
         return self._available
 
+    def change_rate(self, tokens_per_minute: int, now: float) -> None:
+        self.available(now)
+        self._most = tokens_per_minute
+
     def take(self, tokens: int, now: float) -> None:
         if tokens > self._most:
             raise ValueError("the request needs more tokens than the allowance per minute")

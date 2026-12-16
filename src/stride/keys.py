@@ -3,6 +3,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import tempfile
 from pathlib import Path
 
@@ -68,6 +69,30 @@ def load_keys(path: Path) -> dict[str, Tenant]:
             raise KeyFileError("two names in the key file have the same key")
         tenants[stored] = tenant
     return tenants
+
+
+class KeyFile:
+    def __init__(self, path: Path):
+        self._path = path
+        self._version = self._read_version()
+        self._tenants = load_keys(path)
+
+    def _read_version(self) -> tuple[int, int, int] | None:
+        try:
+            status = self._path.stat()
+        except OSError:
+            return None
+        return status.st_ino, status.st_size, status.st_mtime_ns
+
+    def tenants(self) -> dict[str, Tenant]:
+        version = self._read_version()
+        if version != self._version:
+            self._version = version
+            try:
+                self._tenants = load_keys(self._path)
+            except KeyFileError as error:
+                print(f"keeping the previous keys: {error}", file=sys.stderr)
+        return self._tenants
 
 
 def add_key(path: Path, tenant: str) -> str:
