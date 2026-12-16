@@ -87,7 +87,7 @@ def test_reused_pages_give_the_same_logits(backend_name, backend, toy_spec, page
 def test_followers_do_not_disturb_the_owner(backend, toy_spec):
     ids = np.random.default_rng(3).integers(0, 60, 40).tolist()
     storage = backend.create_storage(40, 4)
-    shared, alone = storage.open_shared(40, ids, "a"), backend.create_cache(40)
+    shared, alone = storage.open_shared(40, ids, "a"), backend.create_storage(40, 4).open(40)
     for cache in (shared, alone):
         backend.score(ids[:18], cache, 1)
     shared.publish()

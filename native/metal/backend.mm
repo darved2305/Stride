@@ -252,6 +252,11 @@ struct KeyValueCache::Storage {
 
 namespace {
 
+struct DirectRows {
+    std::size_t projection;
+    std::size_t attention;
+};
+
 struct CacheKernels {
     id<MTLComputePipelineState> append_keys_and_values;
     id<MTLComputePipelineState> attend_rows;
@@ -311,6 +316,7 @@ struct Model::State {
     Tensor embedding;
     std::vector<LayerBuffers> layers;
     Tensor final_norm;
+    DirectRows direct{};
     ArenaPlan plan;
     id<MTLBuffer> scratch;
     id<MTLBuffer> inputs;
@@ -461,9 +467,18 @@ std::size_t heads_per_tile(const ModelShape& shape, const Tuning& tuning, std::s
                                    shape.query_heads / shape.kv_heads);
 }
 
+DirectRows direct_rows(const Tuning& tuning, Precision precision, bool same_as_single_steps) {
+    if (same_as_single_steps) {
+        return {tuning.direct_rows, tuning.direct_rows};
+    }
+    return {precision == Precision::int8 ? tuning.direct_projection_rows_int8
+                                         : tuning.direct_projection_rows,
+            tuning.direct_attention_rows};
+}
+
 ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, Precision precision,
-                       bool fused_attention,
-                       std::size_t rows, std::size_t visible_tokens) {
+                       bool fused_attention, const DirectRows& direct, std::size_t rows,
+                       std::size_t visible_tokens) {
     const std::size_t channels = checked_product(rows, shape.channels);
     const std::size_t kv_channels = checked_product(rows, shape.kv_channels());
     const std::size_t intermediate =
@@ -495,7 +510,7 @@ ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, Precision 
     lifetimes[kTotals] = {!materialized_scores ? 0 : checked_product(rows, shape.query_heads), kAttend,
                           kAttend};
     lifetimes[kAttendedHeads] = {batched_channels, kAttend, kAttend};
-    if (precision == Precision::int8 && rows > tuning.direct_rows) {
+    if (precision == Precision::int8 && rows > direct.projection) {
         const std::size_t largest_matrix =
             checked_product(shape.channels, std::max(shape.channels, 2 * shape.intermediate_channels));
         lifetimes[kExpandedWeight] = {(largest_matrix + 1) / 2, kInputNorm, kFinal};
@@ -519,6 +534,8 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     if (tuning.prompt_rows_per_submission == 0 || tuning.attention_score_bytes == 0 ||
         tuning.decode_threads_per_head == 0 || tuning.quantized_group == 0 ||
         tuning.quantized_group % 4 != 0 || tuning.direct_rows == 0 ||
+        tuning.direct_projection_rows == 0 || tuning.direct_projection_rows_int8 == 0 ||
+        tuning.direct_attention_rows == 0 ||
         tuning.prompt_attention_rows == 0 || tuning.prompt_attention_rows % kMatrixSide != 0 ||
         tuning.prompt_attention_keys == 0 || tuning.prompt_attention_keys % kMatrixSide != 0 || !(tuning.working_set_fraction > 0) ||
         tuning.working_set_fraction > 1) {
@@ -798,7 +815,8 @@ std::size_t Model::State::prompt_attention_threads(const CacheKernels& kernels) 
 }
 
 void Model::State::prepare(std::size_t rows, std::size_t visible_tokens) {
-    plan = plan_scratch(shape, tuning, precision, fused_prompt_attention, rows, visible_tokens);
+    plan = plan_scratch(shape, tuning, precision, fused_prompt_attention, direct, rows,
+                        visible_tokens);
     grow(scratch, checked_product(plan.capacity_elements, sizeof(float)));
 }
 
@@ -1109,7 +1127,7 @@ template <typename State>
 bool projects_directly(const State& state, const Tensor& x, const Tensor& weight) {
     const bool large_quantized_head =
         weight.scales != nil && weight.rows == state.shape.vocabulary_rows;
-    return x.rows <= state.tuning.direct_rows || large_quantized_head;
+    return x.rows <= state.direct.projection || large_quantized_head;
 }
 
 template <typename State>
@@ -1417,6 +1435,10 @@ std::vector<std::vector<float>> Model::forward_batch(std::span<const BatchEntry>
         throw std::invalid_argument("too many rows to record activations");
     }
 
+    const bool same_as_single_steps =
+        std::ranges::any_of(batch, [](const BatchEntry& entry) { return entry.logit_rows > 1; });
+    state.direct = direct_rows(state.tuning, state.precision, same_as_single_steps);
+
     std::vector<StepPages> steps;
     steps.reserve(batch.size());
     for (std::size_t index = 0; index < batch.size(); ++index) {
@@ -1571,7 +1593,7 @@ std::vector<std::vector<float>> Model::forward_batch(std::span<const BatchEntry>
                     const Tensor queries = part(q, segment, sizeof(float));
                     const Tensor output = part(attended, segment, state.stored_element_bytes);
                     if (segment.rows == 1 ||
-                        segment.sequence->ids.size() <= state.tuning.direct_rows ||
+                        segment.sequence->ids.size() <= state.direct.attention ||
                         (segment.sequence->paged && !state.fused_prompt_attention)) {
                         encode_direct_attention(state, submission, queries, cached(segment),
                                                 output, attention_shape(segment));

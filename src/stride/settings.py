@@ -22,6 +22,9 @@ class GpuSettings:
     decode_threads_per_head: int = 128
     quantized_group: int = 128
     direct_rows: int = 24
+    direct_projection_rows: int = 8
+    direct_projection_rows_int8: int = 40
+    direct_attention_rows: int = 4
     prompt_attention_rows: int = 8
     prompt_attention_keys: int = 32
     working_set_fraction: float = 0.75
@@ -36,6 +39,9 @@ class GpuSettings:
                 "decode_threads_per_head",
                 "quantized_group",
                 "direct_rows",
+                "direct_projection_rows",
+                "direct_projection_rows_int8",
+                "direct_attention_rows",
                 "prompt_attention_rows",
                 "prompt_attention_keys",
             ),

@@ -10,7 +10,7 @@ from stride import _native
 from stride.config import ModelSpec
 from stride.loading import assemble_weights, expected_shapes, widen_bf16
 from stride.runtime import BackendError, open_backend
-from stride.settings import GpuSettings
+from stride.settings import GpuSettings, SettingsError
 
 pytestmark = pytest.mark.skipif(
     not hasattr(_native, "MetalModel"), reason="this build does not include Metal"
@@ -253,6 +253,84 @@ def test_every_final_chunk_size_is_supported(
     expected = reference.score(ids, reference.create_cache(60), prompt_tokens)
     error = np.sqrt(np.mean((actual - expected) ** 2) / np.mean(expected**2))
     assert error <= MAX_FP16_NORMALIZED_RMS
+
+
+@pytest.mark.parametrize("cutoffs", [(1, 1), (1, 40), (40, 1), (8, 4)])
+@pytest.mark.parametrize("paged", [True, False])
+def test_short_prompts_match_the_reference_on_every_path(precision, cutoffs, paged):
+    spec = ModelSpec(
+        layers=2,
+        channels=64,
+        intermediate_channels=40,
+        query_heads=4,
+        kv_heads=2,
+        vocabulary_rows=50,
+        max_positions=100,
+        norm_epsilon=1e-6,
+        rope_base=10000.0,
+        stop_ids=(),
+    )
+    projection_rows, attention_rows = cutoffs
+    settings = GpuSettings(
+        direct_projection_rows=projection_rows,
+        direct_projection_rows_int8=projection_rows,
+        direct_attention_rows=attention_rows,
+    )
+    weights = random_model(spec)
+    backend = open_backend(precision, spec, weights, settings)
+    exact = open_backend(precision, spec, weights, GpuSettings(direct_rows=100))
+    reference = open_backend("numpy", spec, weights)
+    storage = backend.create_storage(10, 16)
+    ids = np.random.default_rng(4).integers(0, 50, 80)
+
+    def error(actual, expected):
+        return np.sqrt(np.mean((actual - expected) ** 2) / np.mean(expected**2))
+
+    for rows in (2, 4, 5, 8, 9, 15, 16, 17, 24, 25, 33):
+        cache = storage.open(80) if paged else backend.create_cache(80)
+        exact_cache, reference_cache = exact.create_cache(80), reference.create_cache(80)
+        for engine, opened in ((exact, exact_cache), (reference, reference_cache)):
+            engine.score(ids[:40], opened, 40)
+        backend.forward(ids[:40], cache)
+        backend.forward(ids[40 : 40 + rows], cache)
+        exact.score(ids[40 : 40 + rows], exact_cache, rows)
+        reference.forward(ids[40 : 40 + rows], reference_cache)
+        after = reference.forward([7], reference_cache)
+        baseline = error(exact.forward([7], exact_cache), after)
+        assert error(backend.forward([7], cache), after) <= 1.5 * baseline + 2e-4, rows
+
+
+@pytest.mark.parametrize("paged", [True, False])
+def test_scoring_many_rows_is_bitwise_identical_to_single_steps(precision, paged):
+    spec = ModelSpec(
+        layers=2,
+        channels=256,
+        intermediate_channels=600,
+        query_heads=4,
+        kv_heads=2,
+        vocabulary_rows=500,
+        max_positions=100,
+        norm_epsilon=1e-6,
+        rope_base=10000.0,
+        stop_ids=(),
+    )
+    backend = open_backend(precision, spec, random_model(spec))
+    ids = np.random.default_rng(5).integers(0, 500, 60)
+    for rows in (2, 5, 9, 17, backend.identical_rows):
+        storage = backend.create_storage(20, 16)
+        caches = [storage.open(80) if paged else backend.create_cache(80) for _ in range(2)]
+        for cache in caches:
+            backend.forward(ids[:30], cache)
+        scored = backend.score(ids[30 : 30 + rows], caches[0], rows)
+        stepped = np.stack([backend.forward(ids[[30 + row]], caches[1]) for row in range(rows)])
+        np.testing.assert_array_equal(scored, stepped)
+        np.testing.assert_array_equal(*(backend.forward([3], cache) for cache in caches))
+
+
+@pytest.mark.parametrize("field", ["projection_rows", "projection_rows_int8", "attention_rows"])
+def test_direct_cutoffs_must_be_positive(field):
+    with pytest.raises(SettingsError, match=f"direct_{field}"):
+        GpuSettings(**{f"direct_{field}": 0})
 
 
 @pytest.mark.parametrize(
