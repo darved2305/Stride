@@ -3,8 +3,11 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Literal
+
+import numpy as np
 
 from stride.config import ModelSpec
 from stride.generation import masked, validate_request
@@ -72,6 +75,7 @@ class Engine:
         self._next_expiry = 0.0
         self._budgets: dict[str, TokenBudget] = {}
         self.metrics = EngineMetrics()
+        self._samplers = ThreadPoolExecutor(serving.sampling_threads, "stride-sampler")
 
     def submit(
         self,
@@ -172,27 +176,38 @@ class Engine:
             ):
                 self._emit(ticket, "", "timeout")
 
-    def _advance(self, chunk: Chunk, logits) -> None:
+    def _choose(self, chunk: Chunk, logits: np.ndarray) -> int | None:
+        if not chunk.reaches_the_end:
+            return None
+        sequence = chunk.sequence
+        return choose_token(
+            masked(logits, self._mapped_tokens)[0],
+            sequence.history,
+            sequence.sampling,
+            sequence.generated_tokens,
+        )
+
+    def _choose_all(self, chunks: list[Chunk], results: list[np.ndarray]) -> list[int | None]:
+        sampled = sum(
+            chunk.reaches_the_end and chunk.sequence.sampling.temperature > 0 for chunk in chunks
+        )
+        run = self._samplers.map if sampled > 1 else map
+        return list(run(self._choose, chunks, results))
+
+    def _advance(self, chunk: Chunk, token: int | None) -> None:
         sequence = chunk.sequence
         self._scheduler.charge(chunk)
         if not sequence.generated_tokens:
             self.metrics.tokens["prompt"] += chunk.tokens
             if sequence.fed_tokens == sequence.reused_tokens:
                 self.metrics.tokens["reused"] += sequence.reused_tokens
-        finished_prompt = chunk.reaches_the_end
         sequence.fed_tokens += chunk.tokens
         ticket = self._tickets.get(sequence)
         if ticket is None:
             return
         sequence.cache.publish()
-        if not finished_prompt:
+        if token is None:
             return
-        token = choose_token(
-            masked(logits, self._mapped_tokens)[0],
-            sequence.history,
-            sequence.sampling,
-            sequence.generated_tokens,
-        )
         sequence.history.append(token)
         self.metrics.tokens["generated"] += 1
         if sequence.generated_tokens == 1:
@@ -237,10 +252,11 @@ class Engine:
                     if ticket := self._tickets.get(chunk.sequence):
                         self._emit(ticket, "", "failed")
             return True
+        tokens = self._choose_all(chunks, results)
         with self._changed:
             self.metrics.steps += 1
-            for chunk, logits in zip(chunks, results, strict=True):
-                self._advance(chunk, logits)
+            for chunk, token in zip(chunks, tokens, strict=True):
+                self._advance(chunk, token)
         return True
 
     def _end_all(self, reason: FinishReason) -> None:
@@ -273,6 +289,7 @@ class Engine:
             self._changed.notify()
         if self._thread is not None:
             self._thread.join()
+        self._samplers.shutdown()
 
     @property
     def running(self) -> bool:

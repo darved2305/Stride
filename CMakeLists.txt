@@ -22,7 +22,8 @@ add_library(stride_core STATIC
     native/core/prefix.cpp
     native/core/weights.cpp
     native/cpu/attention.cpp
-    native/cpu/ops.cpp)
+    native/cpu/ops.cpp
+    native/cpu/sampling.cpp)
 target_include_directories(stride_core PUBLIC native/include)
 target_compile_options(stride_core PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion)
 if(STRIDE_WARNINGS_AS_ERRORS)
@@ -73,7 +74,7 @@ endif()
 
 if(STRIDE_BUILD_TESTS)
     enable_testing()
-    foreach(test_name IN ITEMS core pages prefix cache)
+    foreach(test_name IN ITEMS core pages prefix cache sampling)
         add_executable(test_${test_name} tests/native/test_${test_name}.cpp)
         target_link_libraries(test_${test_name} PRIVATE stride_core)
         add_test(NAME ${test_name} COMMAND test_${test_name})

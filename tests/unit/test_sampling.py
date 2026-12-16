@@ -3,6 +3,7 @@ import math
 import numpy as np
 import pytest
 
+from stride import _native
 from stride.sampling import (
     SamplingError,
     SamplingSettings,
@@ -11,7 +12,6 @@ from stride.sampling import (
     cumulative_distribution,
     penalize_repetition,
     philox4x32,
-    ranked_ids,
     top_margin,
     uniform,
 )
@@ -300,7 +300,8 @@ def tricky_layouts():
 def test_ranking_matches_a_stable_sort(layout, count):
     logits = tricky_layouts()[layout]
     expected = np.argsort(-logits, kind="stable")[:count]
-    np.testing.assert_array_equal(ranked_ids(logits, count), expected)
+    np.testing.assert_array_equal(_native.ranked_ids(logits, count), expected)
+    assert _native.largest_id(logits) == int(np.argmax(logits))
 
 
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
@@ -354,3 +355,65 @@ def test_complete_distributions_are_bit_identical_to_a_full_sort():
         expected_ids, expected = sorted_distribution(logits, settings)
         np.testing.assert_array_equal(ids, expected_ids)
         assert cumulative.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("size", [1, 2, 63, 64, 65, 127, 1000, 151936])
+def test_kept_weight_matches_double_precision_softmax(size):
+    generator = np.random.default_rng(size)
+    for _ in range(30):
+        logits, settings = random_case(generator, size)
+        if np.isneginf(logits).all():
+            continue
+        scaled = logits.astype(np.float64) / settings.temperature
+        weights = np.exp(scaled - scaled.max())
+        kept = weights[weights >= settings.min_p]
+        tokens, total = _native.kept_weight(logits, settings.temperature, settings.min_p)
+        assert tokens == kept.size
+        assert total == pytest.approx(math.fsum(kept), rel=2e-15, abs=0)
+
+
+def test_every_weight_is_within_one_part_in_1e15():
+    distances = np.concatenate([np.geomspace(1e-12, 690, 4000), np.arange(0, 995) * math.log(2)])
+    for distance in distances.astype(np.float32):
+        logits = np.array([-distance, 0], np.float32)
+        weight = math.exp(-float(distance))
+        assert _native.kept_weight(logits, 1.0, weight * (1 - 1e-15))[0] == 2
+        above = weight * (1 + 1e-15)
+        assert _native.kept_weight(logits, 1.0, above)[0] == (above <= 1)
+
+
+def test_largest_id_is_the_first_of_equal_logits():
+    for size in (1, 5, 64, 65, 200):
+        for first in range(size):
+            logits = np.full(size, -3.0, np.float32)
+            logits[first:] = 7
+            assert _native.largest_id(logits) == first
+
+
+@pytest.mark.parametrize("position", [0, 63, 64, 149])
+def test_native_ranking_rejects_logits_that_are_not_numbers(position):
+    logits = np.zeros(150, np.float32)
+    logits[position] = np.nan
+    for call in (
+        lambda: _native.largest_id(logits),
+        lambda: _native.ranked_ids(logits, 3),
+        lambda: _native.kept_weight(logits, 1.0, 0.0),
+    ):
+        with pytest.raises(ValueError, match="numbers"):
+            call()
+
+
+def test_native_ranking_rejects_unusable_input():
+    logits = np.zeros(4, np.float32)
+    with pytest.raises(ValueError):
+        _native.largest_id(logits[:0])
+    with pytest.raises(ValueError):
+        _native.largest_id(logits.reshape(2, 2))
+    with pytest.raises(TypeError):
+        _native.largest_id(logits.astype(np.float64))
+    for temperature in (0.0, -1.0, math.nan):
+        with pytest.raises(ValueError, match="temperature"):
+            _native.kept_weight(logits, temperature, 0.0)
+    with pytest.raises(ValueError, match="finite"):
+        _native.kept_weight(np.full(4, -np.inf, np.float32), 1.0, 0.0)
+    assert _native.ranked_ids(logits, 0).size == 0

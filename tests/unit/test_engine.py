@@ -242,3 +242,57 @@ def test_worker_crash_ends_every_request(make_engine, backend, monkeypatch):
     assert collector.reason == "failed"
     engine.stop()
     assert not engine.running
+
+
+def test_sampling_threads_do_not_change_replies(make_engine):
+    def replies(threads):
+        engine = make_engine(sampling_threads=threads)
+        collectors = [
+            submit(
+                engine,
+                [index + 1, 2, 3],
+                16,
+                SamplingSettings(temperature=1.5, top_p=0.95, seed=index),
+            )[1]
+            for index in range(8)
+        ]
+        drain(engine)
+        engine.stop()
+        return [collector.text for collector in collectors]
+
+    alone = replies(1)
+    assert len(set(alone)) > 4
+    assert replies(4) == alone
+
+
+def test_clients_can_submit_and_cancel_while_tokens_are_chosen(make_engine, monkeypatch):
+    engine = make_engine()
+    sampling = SamplingSettings(temperature=1.0)
+    first, _ = submit(engine, [1, 2, 3], 8, sampling)
+    submit(engine, [4, 5, 6], 8, sampling)
+    choosing, resume = threading.Event(), threading.Event()
+    choose = Engine._choose
+
+    def wait_then_choose(*arguments):
+        choosing.set()
+        assert resume.wait(10)
+        return choose(*arguments)
+
+    monkeypatch.setattr(Engine, "_choose", wait_then_choose)
+    stepping = threading.Thread(target=engine.step)
+    stepping.start()
+    assert choosing.wait(10)
+    late = []
+    client = threading.Thread(
+        target=lambda: (late.append(submit(engine, [7, 8], 4)[1]), engine.cancel(first))
+    )
+    client.start()
+    client.join(5)
+    blocked = client.is_alive()
+    resume.set()
+    stepping.join()
+    client.join()
+    assert not blocked
+    drain(engine)
+    assert first.finish_reason == "cancelled"
+    assert late[0].reason == "length"

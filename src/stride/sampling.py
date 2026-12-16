@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from stride import _native
+
 WORD_MASK = 0xFFFFFFFF
 PHILOX_ROUNDS = 10
 PHILOX_MULTIPLIERS = (0xD2511F53, 0xCD9E8D57)
@@ -18,7 +20,6 @@ SAMPLING_ORDER = (
 )
 
 
-SAMPLE_ROWS_PER_TOKEN = 16
 FIRST_PREFIX_TOKENS = 64
 PREFIX_GROWTH = 8
 
@@ -97,18 +98,6 @@ def top_margin(logits: np.ndarray) -> float:
     return float(logits[best] - others)
 
 
-def ranked_ids(logits: np.ndarray, count: int) -> np.ndarray:
-    if count >= logits.size:
-        return np.argsort(-logits, kind="stable")
-    sample = logits[:: max(1, logits.size // (count * SAMPLE_ROWS_PER_TOKEN))]
-    edge = np.partition(sample, sample.size - count)[sample.size - count]
-    pool = np.flatnonzero(logits >= edge)
-    if pool.size > count * SAMPLE_ROWS_PER_TOKEN:
-        values = logits[pool]
-        pool = pool[values >= np.partition(values, values.size - count)[values.size - count]]
-    return pool[np.argsort(-logits[pool], kind="stable")[:count]]
-
-
 def truncated_distribution(
     logits: np.ndarray,
     ids: np.ndarray,
@@ -137,19 +126,17 @@ def cumulative_distribution(
 ) -> tuple[np.ndarray, np.ndarray]:
     if settings.top_k:
         return truncated_distribution(
-            logits, ranked_ids(logits, settings.top_k), settings, None, None
+            logits, _native.ranked_ids(logits, settings.top_k), settings, None, None
         )
-    scaled = logits.astype(np.float64) / settings.temperature
-    weights = np.exp(scaled - scaled.max())
-    kept = weights >= settings.min_p
-    kept_tokens, total = int(np.count_nonzero(kept)), weights[kept].sum()
+    kept_tokens, total = _native.kept_weight(logits, settings.temperature, settings.min_p)
     target = settings.top_p if settings.top_p < 1 else draw
     count = FIRST_PREFIX_TOKENS
     while True:
-        ids = ranked_ids(logits, min(count, kept_tokens))
+        ids = _native.ranked_ids(logits, min(count, kept_tokens))
         if ids.size == kept_tokens:
             return truncated_distribution(logits, ids, settings, None, None)
-        if np.cumsum(weights[ids])[-2] / total > target:
+        scaled = logits[ids[:-1]].astype(np.float64) / settings.temperature
+        if np.cumsum(np.exp(scaled - scaled[0]))[-1] / total > target:
             return truncated_distribution(logits, ids, settings, total, kept_tokens)
         count *= PREFIX_GROWTH
 
@@ -157,14 +144,17 @@ def cumulative_distribution(
 def choose_token(
     logits: np.ndarray, seen_ids: Iterable[int], settings: SamplingSettings, token_index: int
 ) -> int:
-    best = int(np.argmax(logits))
+    try:
+        best = _native.largest_id(logits)
+    except ValueError as error:
+        raise SamplingError("logits contain NaN or positive infinity") from error
     if np.isneginf(logits[best]):
         raise SamplingError("no token is allowed")
-    if not np.isfinite(logits[best]):
+    if np.isposinf(logits[best]):
         raise SamplingError("logits contain NaN or positive infinity")
     adjusted = adjusted_logits(logits, seen_ids, settings)
     if settings.temperature == 0:
-        return best if adjusted is logits else int(np.argmax(adjusted))
+        return best if adjusted is logits else _native.largest_id(adjusted)
     draw = uniform(settings.seed, token_index)
     ids, cumulative = cumulative_distribution(adjusted, settings, draw)
     return int(ids[np.searchsorted(cumulative, draw, side="right")])

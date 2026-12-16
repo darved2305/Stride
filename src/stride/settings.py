@@ -100,6 +100,7 @@ class ServingSettings:
     most_open_per_tenant: int = 12
     most_passes: int = 8
     decode_row_cost: float = 10.0
+    sampling_threads: int = 4
 
     def __post_init__(self):
         require_positive_integers(
@@ -117,6 +118,7 @@ class ServingSettings:
                 "most_active_per_tenant",
                 "most_open_per_tenant",
                 "most_passes",
+                "sampling_threads",
             ),
         )
         if self.most_active >= self.rows_per_step:

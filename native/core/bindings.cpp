@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "stride/model.hpp"
+#include "stride/sampling.hpp"
 
 #ifdef STRIDE_USE_METAL
 #include "stride/metal.hpp"
@@ -143,6 +144,37 @@ void project(const std::string& kernels, const FloatArray& x, const FloatArray& 
     stride::cpu::project(parse_kernels(kernels), input(x), input(weight), {},
                          stride::Matrix({y.mutable_data(), static_cast<std::size_t>(y.size())},
                                         {extent(y, 0), extent(y, 1)}));
+}
+
+std::span<const float> one_row(const FloatArray& logits) {
+    if (logits.ndim() != 1) {
+        throw std::invalid_argument("logits must be one-dimensional");
+    }
+    return {logits.data(), static_cast<std::size_t>(logits.size())};
+}
+
+IdArray ranked_ids(const FloatArray& logits, std::size_t count) {
+    const std::span<const float> row = one_row(logits);
+    std::vector<std::int64_t> ids;
+    {
+        const py::gil_scoped_release release;
+        ids = stride::sampling::ranked_ids(row, count);
+    }
+    return IdArray(static_cast<py::ssize_t>(ids.size()), ids.data());
+}
+
+std::size_t largest_id(const FloatArray& logits) {
+    const std::span<const float> row = one_row(logits);
+    const py::gil_scoped_release release;
+    return stride::sampling::largest_id(row);
+}
+
+std::pair<std::size_t, double> kept_weight(const FloatArray& logits, double temperature,
+                                           double min_p) {
+    const std::span<const float> row = one_row(logits);
+    const py::gil_scoped_release release;
+    const auto kept = stride::sampling::kept_weight(row, temperature, min_p);
+    return {kept.tokens, kept.total};
 }
 
 
@@ -303,6 +335,10 @@ PYBIND11_MODULE(_native, module) {
     module.def("accelerate_available", &stride::cpu::accelerate_available);
     module.def("project", &project, py::arg("kernels"), py::arg("x").noconvert(),
                py::arg("weight").noconvert(), py::arg("y").noconvert());
+    module.def("largest_id", &largest_id, py::arg("logits").noconvert());
+    module.def("ranked_ids", &ranked_ids, py::arg("logits").noconvert(), py::arg("count"));
+    module.def("kept_weight", &kept_weight, py::arg("logits").noconvert(), py::arg("temperature"),
+               py::arg("min_p"));
 
     py::class_<stride::SequenceCache>(module, "SequenceCache")
         .def("truncate", &stride::SequenceCache::truncate, py::arg("tokens"),
