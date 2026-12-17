@@ -6,10 +6,9 @@ import numpy as np
 import pytest
 import tokenizers
 
-from stride.manifest import QWEN2_5_0_5B_INSTRUCT
+from stride.config import load_spec
+from stride.manifest import PINNED_SNAPSHOTS
 
-LAYERS = 24
-VOCABULARY_ROWS = 151936
 CAPTURED_POSITIONS = (0, 1, 15, 16, 17, 127, 511)
 
 
@@ -24,6 +23,17 @@ def text(oracle_directory):
 
 
 @pytest.fixture(scope="module")
+def spec(snapshot_directory):
+    return load_spec(snapshot_directory)
+
+
+@pytest.fixture(scope="module")
+def pinned(manifest_path):
+    repository = json.loads(manifest_path.read_text(encoding="utf-8"))["repository"]
+    return PINNED_SNAPSHOTS[repository]
+
+
+@pytest.fixture(scope="module")
 def tokenizer(snapshot_directory):
     return tokenizers.Tokenizer.from_file(str(snapshot_directory / "tokenizer.json"))
 
@@ -33,24 +43,29 @@ def test_fixture_files_are_intact(oracle_directory, index):
         assert hashlib.sha256((oracle_directory / name).read_bytes()).hexdigest() == expected, name
 
 
-def test_oracle_used_the_pinned_checkpoint(index):
-    pinned = {file.name: file.sha256 for file in QWEN2_5_0_5B_INSTRUCT.files}
-    assert index["inputs_sha256"] == {name: pinned[name] for name in index["inputs_sha256"]}
+def test_oracle_used_the_pinned_checkpoint(index, pinned):
+    hashes = {file.name: file.sha256 for file in pinned.files}
+    assert index["inputs_sha256"] == {name: hashes[name] for name in index["inputs_sha256"]}
     assert index["environment"]["transformers"] == "4.48.3"
     assert index["environment"]["dtype"] == "float32"
     assert index["environment"]["attention"] == "eager"
 
 
-def test_checkpoint_inventory(manifest_path):
+def test_checkpoint_inventory(manifest_path, spec):
     tensors = json.loads(manifest_path.read_text(encoding="utf-8"))["tensors"]
-    assert len(tensors) == LAYERS * 12 + 2
-    assert sum(math.prod(tensor["shape"]) for tensor in tensors.values()) == 494_032_768
+    channels, kv, inner = spec.channels, spec.kv_channels, spec.intermediate_channels
+    per_layer = 2 * channels * channels + 2 * kv * channels + 3 * channels * inner
+    biases, norms = channels + 2 * kv, 2 * channels
+    per_layer += biases + norms
+    expected = spec.vocabulary_rows * channels + spec.layers * per_layer + channels
+    assert len(tensors) == spec.layers * 12 + 2
+    assert sum(math.prod(tensor["shape"]) for tensor in tensors.values()) == expected
     assert {tensor["dtype"] for tensor in tensors.values()} == {"BF16"}
     assert "lm_head.weight" not in tensors
-    assert tensors["model.embed_tokens.weight"]["shape"] == [VOCABULARY_ROWS, 896]
-    assert tensors["model.layers.0.self_attn.k_proj.weight"]["shape"] == [128, 896]
-    assert tensors["model.layers.0.mlp.gate_proj.weight"]["shape"] == [4864, 896]
-    assert tensors["model.layers.0.mlp.down_proj.weight"]["shape"] == [896, 4864]
+    assert tensors["model.embed_tokens.weight"]["shape"] == [spec.vocabulary_rows, channels]
+    assert tensors["model.layers.0.self_attn.k_proj.weight"]["shape"] == [kv, channels]
+    assert tensors["model.layers.0.mlp.gate_proj.weight"]["shape"] == [inner, channels]
+    assert tensors["model.layers.0.mlp.down_proj.weight"]["shape"] == [channels, inner]
 
 
 def test_tokenizer_reproduces_oracle_ids(tokenizer, text):
@@ -92,7 +107,8 @@ def test_chat_template_bytes(text):
     )
 
 
-def test_forward_fixtures_are_complete(oracle_directory, index):
+def test_forward_fixtures_are_complete(oracle_directory, index, spec):
+    layers, channels, width = spec.layers, spec.channels, spec.head_width
     for name, summary in index["cases"].items():
         with np.load(oracle_directory / "cases" / f"{name}.npz", allow_pickle=False) as case:
             ids, positions, generated = case["ids"], case["positions"], case["generated_ids"]
@@ -102,16 +118,16 @@ def test_forward_fixtures_are_complete(oracle_directory, index):
             assert positions[-1] == len(ids) - 1, name
             expected_positions = {p for p in CAPTURED_POSITIONS if p < len(ids)} | {len(ids) - 1}
             assert set(positions.tolist()) == expected_positions, name
-            assert case["embedding"].shape == (rows, 896), name
-            assert case["q_rotated"].shape == (LAYERS, 14, rows, 64), name
-            assert case["k_rotated"].shape == (LAYERS, 2, rows, 64), name
-            assert case["v"].shape == (LAYERS, 2, rows, 64), name
-            assert case["attention_output"].shape == (LAYERS, rows, 896), name
-            assert case["mlp_output"].shape == (LAYERS, rows, 896), name
-            assert case["layer_output"].shape == (LAYERS, rows, 896), name
-            assert case["final_norm"].shape == (rows, 896), name
+            assert case["embedding"].shape == (rows, channels), name
+            assert case["q_rotated"].shape == (layers, spec.query_heads, rows, width), name
+            assert case["k_rotated"].shape == (layers, spec.kv_heads, rows, width), name
+            assert case["v"].shape == (layers, spec.kv_heads, rows, width), name
+            assert case["attention_output"].shape == (layers, rows, channels), name
+            assert case["mlp_output"].shape == (layers, rows, channels), name
+            assert case["layer_output"].shape == (layers, rows, channels), name
+            assert case["final_norm"].shape == (rows, channels), name
             step_logits = case["step_logits"]
-            assert step_logits.shape == (len(generated), VOCABULARY_ROWS), name
+            assert step_logits.shape == (len(generated), spec.vocabulary_rows), name
             assert step_logits.dtype == np.float32, name
             assert np.isfinite(step_logits).all(), name
             assert np.argmax(step_logits, axis=-1).tolist() == generated.tolist(), name

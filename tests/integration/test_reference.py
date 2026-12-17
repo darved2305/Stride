@@ -222,5 +222,7 @@ def test_cached_step_matches_recomputation(spec, weights, cases, prefix_tokens):
     assert_logits_match(cached, forward(spec, weights, ids[: prefix_tokens + 1]), prefix_tokens)
 
 
-def test_full_length_cache_is_48_mebibytes(spec):
-    assert KeyValueCache(spec, 2048).storage_bytes == 48 * 1024 * 1024
+def test_full_length_cache_holds_keys_and_values_for_every_layer(spec):
+    float_bytes = 4
+    expected = 2 * spec.layers * spec.kv_channels * 2048 * float_bytes
+    assert KeyValueCache(spec, 2048).storage_bytes == expected

@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from stride import manifest
 from stride.manifest import (
     MANIFEST_NAME,
     MAX_MANIFEST_BYTES,
@@ -83,3 +84,22 @@ def test_malformed_manifest_is_rejected(toy_manifest_path, snapshot, content):
     toy_manifest_path.write_text(content)
     with pytest.raises(SnapshotError, match="manifest"):
         verify_snapshot(toy_manifest_path, snapshot)
+
+
+def test_the_pin_is_chosen_by_repository(toy_manifest_path, snapshot, monkeypatch):
+    monkeypatch.setitem(manifest.PINNED_SNAPSHOTS, snapshot.repository, snapshot)
+    assert verify_snapshot(toy_manifest_path) == toy_manifest_path.parent
+
+
+@pytest.mark.parametrize("repository", ["someone/other-model", None, 7])
+def test_unknown_repository_is_rejected(toy_manifest_path, repository):
+    toy_manifest_path.write_text(json.dumps({"repository": repository, "revision": "a" * 40}))
+    with pytest.raises(SnapshotError, match="not a supported model"):
+        verify_snapshot(toy_manifest_path)
+
+
+def test_every_pin_names_its_own_files():
+    for repository, pinned in manifest.PINNED_SNAPSHOTS.items():
+        assert pinned.repository == repository
+        assert len(pinned.revision) == 40
+        assert {file.name for file in pinned.files} >= {"config.json", "model.safetensors"}

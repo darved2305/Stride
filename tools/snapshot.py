@@ -9,6 +9,7 @@ from pathlib import Path
 from stride.loading import read_header
 from stride.manifest import (
     MANIFEST_NAME,
+    PINNED_SNAPSHOTS,
     QWEN2_5_0_5B_INSTRUCT,
     WEIGHTS_NAME,
     PinnedSnapshot,
@@ -81,8 +82,11 @@ def acquire(destination: Path, snapshot: PinnedSnapshot) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--model", choices=sorted(PINNED_SNAPSHOTS), default=QWEN2_5_0_5B_INSTRUCT.repository
+    )
     arguments = parser.parse_args()
-    print(acquire(arguments.out, QWEN2_5_0_5B_INSTRUCT))
+    print(acquire(arguments.out, PINNED_SNAPSHOTS[arguments.model]))
 
 
 if __name__ == "__main__":
