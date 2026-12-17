@@ -112,7 +112,10 @@ class FreeCopyStorage:
         self._storage = storage
         self._model = model
         self._history = PageHistory()
+        self.open = storage.open
         self.drop_idle = storage.drop_idle
+        self.idle_pages_by_scope = storage.idle_pages_by_scope
+        self.trim_scope = storage.trim_scope
         self.usage = storage.usage
         self.copied_rows: list[int] = []
 
