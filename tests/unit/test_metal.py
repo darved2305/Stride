@@ -609,3 +609,46 @@ def test_float16_weights_are_rejected(toy_spec, toy_weights):
     final_norm = toy_weights.final_norm.astype(np.float16)
     with pytest.raises(TypeError, match="BF16"):
         open_backend("metal", toy_spec, dataclasses.replace(toy_weights, final_norm=final_norm))
+
+
+@pytest.mark.parametrize("precision", ["metal", "metal-int8"])
+@pytest.mark.parametrize("pairs", [16, 32])
+def test_rotary_projections_match_separate_steps(precision, pairs):
+    spec, weights = gated_model(channels=256)
+    settings = GpuSettings(rotary_pairs=pairs)
+    fused = open_backend(precision, spec, weights, settings)
+    if not fused.model.device_info().matrix_accelerators:
+        pytest.skip("this GPU has no matrix accelerators")
+    assert fused.model.rotary_prompt and fused.model.rotary_decode
+    plain = open_backend(
+        precision,
+        spec,
+        weights,
+        dataclasses.replace(settings, rotary_prompt=False, rotary_decode=False),
+    )
+    assert not plain.model.rotary_prompt and not plain.model.rotary_decode
+    ids = np.random.default_rng(8).integers(0, spec.vocabulary_rows, 160)
+    caches = [engine.create_cache(len(ids)) for engine in (plain, fused)]
+    start = 0
+    for rows in (1, 32, 65, 1, 61):
+        results = []
+        for engine, cache in zip((plain, fused), caches, strict=True):
+            recorded = defaultdict(list)
+            logits = engine.model.forward(
+                ids[start : start + rows],
+                cache,
+                lambda name, array, recorded=recorded: recorded[name].append(array),
+            )
+            results.append((recorded["q_rotated"], recorded["k_rotated"], logits))
+        for reference, actual in zip(*results, strict=True):
+            np.testing.assert_array_equal(reference, actual)
+        start += rows
+
+
+@pytest.mark.parametrize(
+    ("precision", "channels", "group"),
+    [("metal-fp32", 128, 128), ("metal", 80, 128), ("metal-int8", 128, 20)],
+)
+def test_rotary_projections_fall_back(precision, channels, group):
+    backend = open_backend(precision, *gated_model(channels), GpuSettings(quantized_group=group))
+    assert not backend.model.rotary_prompt and not backend.model.rotary_decode

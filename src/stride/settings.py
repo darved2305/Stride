@@ -30,6 +30,10 @@ class GpuSettings:
     prompt_attention_keys: int = 32
     working_set_fraction: float = 0.75
     matrix_accelerators: bool = True
+    rotary_prompt: bool = True
+    rotary_decode: bool = True
+    rotary_pairs: int = 16
+    rotary_groups: int = 4
 
     def __post_init__(self):
         require_positive_integers(
@@ -56,8 +60,12 @@ class GpuSettings:
         fraction = self.working_set_fraction
         if type(fraction) not in (int, float) or not 0 < fraction <= 1:
             raise SettingsError("working_set_fraction must be greater than 0 and at most 1")
-        if type(self.matrix_accelerators) is not bool:
-            raise SettingsError("matrix_accelerators must be true or false")
+        for name in ("matrix_accelerators", "rotary_prompt", "rotary_decode"):
+            if type(getattr(self, name)) is not bool:
+                raise SettingsError(f"{name} must be true or false")
+        require_positive_integers(self, ("rotary_pairs", "rotary_groups"))
+        if self.rotary_pairs not in (16, 32) or self.rotary_groups > 32:
+            raise SettingsError("rotary_pairs must be 16 or 32 and rotary_groups at most 32")
 
 
 @dataclass(frozen=True)

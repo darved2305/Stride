@@ -33,6 +33,10 @@ struct Tuning {
     std::size_t prompt_attention_keys;
     double working_set_fraction;
     bool matrix_accelerators;
+    bool rotary_prompt;
+    bool rotary_decode;
+    std::size_t rotary_pairs;
+    std::size_t rotary_groups;
 };
 
 struct DeviceInfo {
@@ -141,6 +145,8 @@ public:
     bool profiling() const;
     bool fused_prompt_attention() const;
     bool accelerated_prompt_attention() const;
+    bool rotary_prompt() const;
+    bool rotary_decode() const;
     bool fused_gate() const;
     void set_profiling(bool enabled);
 

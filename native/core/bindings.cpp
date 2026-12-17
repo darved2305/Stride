@@ -299,7 +299,10 @@ void bind_metal(py::module_& module) {
                      count("prompt_attention_rows"),
                      count("prompt_attention_keys"),
                      tuning.attr("working_set_fraction").cast<double>(),
-                     tuning.attr("matrix_accelerators").cast<bool>()};
+                     tuning.attr("matrix_accelerators").cast<bool>(),
+                     tuning.attr("rotary_prompt").cast<bool>(),
+                     tuning.attr("rotary_decode").cast<bool>(),
+                     count("rotary_pairs"), count("rotary_groups")};
                  const py::gil_scoped_release release;
                  return std::make_unique<Model>(
                      shape, bound, parse_precision(precision),
@@ -323,6 +326,8 @@ void bind_metal(py::module_& module) {
         .def_property_readonly("fused_prompt_attention", &Model::fused_prompt_attention)
         .def_property_readonly("accelerated_prompt_attention",
                                &Model::accelerated_prompt_attention)
+        .def_property_readonly("rotary_prompt", &Model::rotary_prompt)
+        .def_property_readonly("rotary_decode", &Model::rotary_decode)
         .def_property_readonly("fused_gate", &Model::fused_gate);
 }
 #endif

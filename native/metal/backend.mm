@@ -293,6 +293,7 @@ struct Model::State {
     std::size_t prompt_attention_threads(const CacheKernels& kernels) const;
     void prepare_accelerated_attention(MTLCompileOptions* options);
     void prepare_gated_projection();
+    void prepare_rotary();
     bool fuses_gate(std::size_t rows) const;
     void prepare(std::size_t rows, std::size_t visible_tokens);
     void prepare_inputs(std::size_t rows, std::size_t pages);
@@ -324,6 +325,8 @@ struct Model::State {
     bool fused_prompt_attention = false;
     bool accelerated_prompt_attention = false;
     id<MTLComputePipelineState> project_gated = nil;
+    id<MTLComputePipelineState> rotary_prompt = nil;
+    id<MTLComputePipelineState> rotary_decode = nil;
     id<MTLComputePipelineState> split_queries;
     id<MTLComputePipelineState> causal_weights;
     id<MTLComputePipelineState> join_heads;
@@ -554,6 +557,8 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
         tuning.direct_attention_rows == 0 || tuning.direct_gate_rows == 0 ||
         tuning.prompt_attention_rows == 0 || tuning.prompt_attention_rows % kMatrixSide != 0 ||
         tuning.prompt_attention_keys == 0 || tuning.prompt_attention_keys % kMatrixSide != 0 || !(tuning.working_set_fraction > 0) ||
+        (tuning.rotary_pairs != 16 && tuning.rotary_pairs != 32) ||
+        tuning.rotary_groups == 0 || tuning.rotary_groups > kMatrixLanes ||
         tuning.working_set_fraction > 1) {
         throw std::invalid_argument("GPU tuning values are out of range");
     }
@@ -565,6 +570,8 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     MTLCompileOptions* options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
     options.preprocessorMacros = @{
+        @"ROTARY_INT8" : @(storage == Precision::int8 ? 1 : 0),
+        @"ROTARY_PAIRS" : @(tuning.rotary_pairs),
         @"stored" : storage == Precision::float32 ? @"float" : @"half",
         @"QUANTIZED_GROUP" : @(tuning.quantized_group),
         @"MAX_DIRECT_ROWS" : @(kMaxRowsPerKernel),
@@ -593,6 +600,7 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
     rotate = pipeline(@"rotate");
     prepare_accelerated_attention(options);
     prepare_gated_projection();
+    prepare_rotary();
     contiguous_kernels = build_cache_kernels(0);
     const std::size_t width = shape.head_width();
     prompt_attention_bytes =
@@ -762,10 +770,16 @@ void Model::State::prepare_accelerated_attention(MTLCompileOptions* options) {
         MTLCompileOptions* accelerated_options = [options copy];
         accelerated_options.languageVersion = MTLLanguageVersion4_0;
         NSError* error = nil;
-        const id<MTLLibrary> accelerated =
-            [device newLibraryWithSource:@(kAcceleratedShaderSource)
-                                 options:accelerated_options
-                                   error:&error];
+        NSString* source = @(kAcceleratedShaderSource);
+        id<MTLLibrary> accelerated = nil;
+        if (precision != Precision::float32 && (tuning.rotary_prompt || tuning.rotary_decode)) {
+            accelerated = [device newLibraryWithSource:[source stringByAppendingString:@(kRotaryShaderSource)]
+                                                options:accelerated_options
+                                                  error:&error];
+        }
+        if (accelerated == nil) {
+            accelerated = [device newLibraryWithSource:source options:accelerated_options error:&error];
+        }
         if (accelerated == nil) {
             return;
         }
@@ -890,6 +904,140 @@ void Model::State::prepare_gated_projection() {
         kernel.maxTotalThreadsPerThreadgroup >= kGateGroups * kMatrixLanes &&
         gated_projection_matches(queue, kernel, quantized, tuning.quantized_group)) {
         project_gated = kernel;
+    }
+}
+
+void encode_rotary(id<MTLComputeCommandEncoder> encoder, const Tensor& x, const Tensor& weight,
+                   const Tensor& bias, const Tensor& cosines, const Tensor& sines,
+                   const Tensor& output, std::size_t pairs, std::size_t threads) {
+    const Tensor scales{weight.scales != nil ? weight.scales : weight.buffer, 0, 1, 1};
+    bind(encoder, {x, weight, scales, bias, cosines, sines, output});
+    bind_value(encoder, GatedShape{narrow(x.rows), narrow(x.columns), narrow(weight.rows)}, 7);
+    [encoder dispatchThreadgroups:MTLSizeMake((weight.rows / 2 + pairs - 1) / pairs,
+                                              (x.rows + kGateSide - 1) / kGateSide, 1)
+            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+}
+
+bool rotary_matches(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pipeline,
+                    std::size_t width, std::size_t group_size, std::size_t rows,
+                    std::size_t pairs, std::size_t threads) {
+    const bool quantized = group_size != 0;
+    const std::size_t inputs = quantized ? 2 * group_size : 2 * kGateSide;
+    const std::size_t outputs = 2 * width;
+    const auto tensor = [&](std::size_t height, std::size_t columns, std::size_t bytes) {
+        const auto buffer = [queue.device newBufferWithLength:height * columns * bytes
+                                                       options:MTLResourceStorageModeShared];
+        if (buffer == nil) {
+            throw std::runtime_error("cannot allocate rotary test buffer");
+        }
+        return Tensor{buffer, 0, height, columns};
+    };
+    const Tensor x = tensor(rows, inputs, sizeof(_Float16));
+    Tensor weight = tensor(outputs, inputs, quantized ? 1 : sizeof(_Float16));
+    const Tensor bias = tensor(1, outputs, sizeof(_Float16));
+    const Tensor cosines = tensor(rows, width / 2, sizeof(float));
+    const Tensor sines = tensor(rows, width / 2, sizeof(float));
+    const Tensor output = tensor(rows, outputs, sizeof(float));
+    if (quantized) {
+        weight.scales = tensor(outputs, 2, sizeof(_Float16)).buffer;
+    }
+    auto* values = static_cast<_Float16*>(x.buffer.contents);
+    auto* biases = static_cast<_Float16*>(bias.buffer.contents);
+    auto* cosine = static_cast<float*>(cosines.buffer.contents);
+    auto* sine = static_cast<float*>(sines.buffer.contents);
+    for (std::size_t i = 0; i < rows * inputs; ++i) {
+        values[i] = static_cast<_Float16>(static_cast<int>(i * 3 % 31) - 15) / 16;
+    }
+    for (std::size_t i = 0; i < rows * width / 2; ++i) {
+        cosine[i] = std::cos(static_cast<float>(i));
+        sine[i] = std::sin(static_cast<float>(i));
+    }
+    std::vector<double> weights(outputs * inputs);
+    for (std::size_t i = 0; i < outputs; ++i) {
+        biases[i] = static_cast<_Float16>(i % 23) / 32;
+        for (std::size_t k = 0; k < inputs; ++k) {
+            const std::size_t index = i * inputs + k;
+            const int code = static_cast<int>(index * 7 % 19) - 9;
+            if (quantized) {
+                const std::size_t group = index / group_size;
+                const auto scale = static_cast<_Float16>(group % 3 + 1) / 256;
+                static_cast<_Float16*>(weight.scales.contents)[group] = scale;
+                static_cast<std::int8_t*>(weight.buffer.contents)[index] = code;
+                weights[index] = code * static_cast<double>(scale);
+            } else {
+                weights[index] = static_cast<double>(code) / 256;
+                static_cast<_Float16*>(weight.buffer.contents)[index] = weights[index];
+            }
+        }
+    }
+    const auto commands = [queue commandBuffer];
+    const auto encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    encode_rotary(encoder, x, weight, bias, cosines, sines, output, pairs, threads);
+    [encoder endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted) {
+        return false;
+    }
+    const auto* actual = static_cast<const float*>(output.buffer.contents);
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto product = [&](std::size_t channel) {
+            double sum = biases[channel];
+            for (std::size_t k = 0; k < inputs; ++k) {
+                sum += static_cast<double>(values[row * inputs + k]) * weights[channel * inputs + k];
+            }
+            return sum;
+        };
+        for (std::size_t pair = 0; pair < outputs / 2; ++pair) {
+            const std::size_t first = pair / (width / 2) * width + pair % (width / 2);
+            const std::size_t angle = row * (width / 2) + pair % (width / 2);
+            const double a = product(first);
+            const double b = product(first + width / 2);
+            const double low = a * cosine[angle] - b * sine[angle];
+            const double high = a * sine[angle] + b * cosine[angle];
+            const std::size_t index = row * outputs + first;
+            if (!(std::abs(actual[index] - low) <= kExactProductTolerance &&
+                  std::abs(actual[index + width / 2] - high) <= kExactProductTolerance)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void Model::State::prepare_rotary() {
+    const bool quantized = precision == Precision::int8;
+    const auto width = shape.head_width();
+    if (accelerated_library == nil || precision == Precision::float32 ||
+        (quantized && (tuning.quantized_group % kGateSide != 0 ||
+                       shape.channels % tuning.quantized_group != 0 ||
+                       tuning.quantized_group > 4 * kGateSide)) ||
+        shape.channels % kGateSide != 0 || width / 2 % tuning.rotary_pairs != 0 ||
+        width > 4 * kGateSide) {
+        return;
+    }
+    const auto checked = [&](NSString* name, std::size_t rows, std::size_t pairs,
+                             std::size_t threads) -> id<MTLComputePipelineState> {
+        try {
+            const auto kernel = build(accelerated_library, name, 1, 0);
+            if (kernel.threadExecutionWidth == kMatrixLanes &&
+                kernel.maxTotalThreadsPerThreadgroup >= threads &&
+                rotary_matches(queue, kernel, width, quantized ? tuning.quantized_group : 0,
+                               rows, pairs, threads)) {
+                return kernel;
+            }
+        } catch (const std::runtime_error&) {
+            return nil;
+        }
+        return nil;
+    };
+    if (tuning.rotary_prompt) {
+        rotary_prompt = checked(@"project_rotary", kGateSide + 1, tuning.rotary_pairs, kMatrixLanes);
+    }
+    if (tuning.rotary_decode) {
+        rotary_decode = checked(@"decode_rotary", 1, tuning.rotary_groups,
+                                tuning.rotary_groups * kMatrixLanes);
     }
 }
 
@@ -1147,6 +1295,14 @@ bool Model::accelerated_prompt_attention() const {
     return state_->accelerated_prompt_attention;
 }
 
+bool Model::rotary_prompt() const {
+    return state_->rotary_prompt != nil;
+}
+
+bool Model::rotary_decode() const {
+    return state_->rotary_decode != nil;
+}
+
 bool Model::fused_gate() const {
     return state_->project_gated != nil;
 }
@@ -1313,6 +1469,32 @@ void encode_rotation(const State& state, Submission& submission, const Tensor& h
     bind_value(encoder, narrow(heads.columns), 3);
     bind_value(encoder, narrow(cosines.columns), 4);
     dispatch_elements(encoder, state.rotate, heads.columns / 2, heads.rows);
+}
+
+template <typename State>
+void encode_qkv(State& state, Submission& submission, const Tensor& x,
+                const LayerBuffers& weights, const Tensor& cosines, const Tensor& sines,
+                const Tensor& q, const Tensor& k, const Tensor& v) {
+    const bool decode = x.rows == 1;
+    const auto rotary = decode ? state.rotary_decode : state.rotary_prompt;
+    if (rotary != nil && (decode || x.rows > state.direct.projection)) {
+        const auto encoder = submission.compute(rotary);
+        const auto pairs = decode ? state.tuning.rotary_groups : state.tuning.rotary_pairs;
+        const auto threads = decode ? pairs * kMatrixLanes : kMatrixLanes;
+        encode_rotary(encoder, x, weights.q_weight, weights.q_bias, cosines, sines, q, pairs, threads);
+        encode_rotary(encoder, x, weights.k_weight, weights.k_bias, cosines, sines, k, pairs, threads);
+        encode_projection(state, submission, x, weights.v_weight, v);
+        encode_bias(state, submission, v, weights.v_bias);
+        return;
+    }
+    encode_projection(state, submission, x, weights.q_weight, q);
+    encode_projection(state, submission, x, weights.k_weight, k);
+    encode_projection(state, submission, x, weights.v_weight, v);
+    encode_bias(state, submission, q, weights.q_bias);
+    encode_bias(state, submission, k, weights.k_bias);
+    encode_bias(state, submission, v, weights.v_bias);
+    encode_rotation(state, submission, q, cosines, sines);
+    encode_rotation(state, submission, k, cosines, sines);
 }
 
 struct CacheView {
@@ -1692,14 +1874,7 @@ std::vector<std::vector<float>> Model::forward_batch(std::span<const BatchEntry>
                 const Tensor q = state.slot(kQ, rows, channels);
                 const Tensor k = state.slot(kK, rows, shape.kv_channels());
                 const Tensor v = state.slot(kV, rows, shape.kv_channels());
-                encode_projection(state, submission, normalized, weights.q_weight, q);
-                encode_projection(state, submission, normalized, weights.k_weight, k);
-                encode_projection(state, submission, normalized, weights.v_weight, v);
-                encode_bias(state, submission, q, weights.q_bias);
-                encode_bias(state, submission, k, weights.k_bias);
-                encode_bias(state, submission, v, weights.v_bias);
-                encode_rotation(state, submission, q, cosines, sines);
-                encode_rotation(state, submission, k, cosines, sines);
+                encode_qkv(state, submission, normalized, weights, cosines, sines, q, k, v);
                 mark("query_key_value");
                 observe("q_rotated", q);
                 observe("k_rotated", k);

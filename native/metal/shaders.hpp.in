@@ -7,4 +7,6 @@ inline constexpr const char* kShaderSource = R"METAL(@STRIDE_SHADER_SOURCE@)META
 inline constexpr const char* kAcceleratedShaderSource =
     R"METAL(@STRIDE_ACCELERATED_SOURCE@)METAL";
 
+inline constexpr const char* kRotaryShaderSource = R"METAL(@STRIDE_ROTARY_SOURCE@)METAL";
+
 }
