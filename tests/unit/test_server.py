@@ -1,7 +1,9 @@
 import asyncio
+import contextlib
 import json
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 
 import httpx
@@ -71,17 +73,28 @@ def engine(toy_spec, slow_backend):
     return Engine(toy_spec, slow_backend, RuntimeSettings(serving=serving), 64)
 
 
-@contextmanager
-def serve(engine, tenants=None):
+def start_server(engine, tenants=None, grace_seconds=None):
     settings = RuntimeSettings(max_prompt_bytes=4096, serving=engine._settings.serving)
     app = create_app(Service(engine, ToyCodec(), MODEL, settings), tenants)
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=0,
+        log_level="error",
+        timeout_graceful_shutdown=grace_seconds,
+    )
+    server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     while not server.started:
         assert thread.is_alive()
         time.sleep(0.005)
-    port = server.servers[0].sockets[0].getsockname()[1]
+    return server, thread, server.servers[0].sockets[0].getsockname()[1]
+
+
+@contextmanager
+def serve(engine, tenants=None):
+    server, thread, port = start_server(engine, tenants)
     with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=20) as connection:
         yield connection
     server.should_exit = True
@@ -285,6 +298,7 @@ def test_model_list_and_health(client, engine):
     assert client.get("/readyz").json() == {"status": "ok", "active": 0, "waiting": 0}
     engine.stop()
     assert client.get("/readyz").status_code == 503
+    assert client.get("/livez").status_code == 200
     assert client.post("/v1/chat/completions", json=chat()).status_code == 503
 
 
@@ -515,3 +529,139 @@ def test_key_changes_apply_without_a_restart(engine, tmp_path):
         assert (status(connection, first), status(connection, second)) == (401, 200)
         path.unlink()
         assert status(connection, second) == 200
+
+
+def test_a_crashed_engine_fails_the_liveness_check(client, engine, slow_backend, monkeypatch):
+    def crash(batch):
+        raise TypeError("unexpected")
+
+    monkeypatch.setattr(threading, "excepthook", lambda arguments: None)
+    monkeypatch.setattr(slow_backend, "score_batch", crash)
+    assert client.post("/v1/chat/completions", json=chat()).status_code == 500
+    wait_until(lambda: not engine.running)
+    response = client.get("/livez")
+    assert response.status_code == 503
+    assert response.json() == {"status": "failed"}
+    assert client.get("/readyz").status_code == 503
+    assert client.post("/v1/chat/completions", json=chat()).status_code == 503
+
+
+def test_ten_times_the_load_is_refused_at_once_and_drains(client, engine, slow_backend):
+    serving = engine._settings.serving
+    offered = 10 * (serving.most_active + serving.most_waiting)
+    slow_backend.delay = 0.01
+    results = [None] * offered
+
+    def ask(index):
+        body = chat(f"question {index}", max_tokens=12, stream=bool(index % 2))
+        started = time.monotonic()
+        with client.stream("POST", "/v1/chat/completions", json=body) as response:
+            if response.status_code != 200:
+                response.read()
+                results[index] = (response.status_code, time.monotonic() - started, response)
+                return
+            if body["stream"]:
+                *parts, last = events(response)
+                assert last == "[DONE]"
+                text = "".join(
+                    json.loads(part)["choices"][0]["delta"].get("content", "")
+                    for part in parts
+                    if json.loads(part)["choices"]
+                )
+            else:
+                text = json.loads(response.read())["choices"][0]["message"]["content"]
+            results[index] = (200, time.monotonic() - started, text)
+
+    threads = [threading.Thread(target=ask, args=(index,)) for index in range(offered)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+        assert not thread.is_alive()
+    statuses = Counter(status for status, _, _ in results)
+    assert set(statuses) <= {200, 429}
+    assert statuses[200] >= serving.most_active + serving.most_waiting
+    assert statuses[429] >= offered // 2
+    for status, seconds, response in results:
+        if status == 429:
+            assert response.json()["error"]["code"] == "queue_full"
+            assert response.headers["Retry-After"] == "1"
+            assert seconds < 1
+    slow_backend.delay = 0.0
+    for index, (status, _, text) in enumerate(results):
+        if status == 200:
+            alone = client.post(
+                "/v1/chat/completions", json=chat(f"question {index}", max_tokens=12)
+            )
+            assert alone.json()["choices"][0]["message"]["content"] == text
+    wait_until(lambda: engine.counts() == (0, 0))
+    values = parse_metrics(client.get("/metrics").text)
+    finished = sum(
+        count for name, count in values.items() if name.startswith("stride_requests_finished")
+    )
+    assert finished == 2 * statuses[200]
+    assert values['stride_requests_refused_total{code="queue_full"}'] == statuses[429]
+    assert values['stride_pages{state="held"}'] == 0
+
+
+def test_shutdown_ends_a_long_generation_within_the_grace_period(engine, slow_backend):
+    slow_backend.delay = 0.1
+    grace_seconds = 1
+    server, thread, port = start_server(engine, grace_seconds=grace_seconds)
+    received = bytearray()
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=20) as connection:
+        body = chat(max_tokens=50, stream=True)
+        with connection.stream("POST", "/v1/chat/completions", json=body) as response:
+            chunks = response.iter_raw()
+            received += next(chunks)
+            started = time.monotonic()
+            server.should_exit = True
+            with contextlib.suppress(httpx.RemoteProtocolError):
+                for chunk in chunks:
+                    received += chunk
+        thread.join(20)
+        seconds = time.monotonic() - started
+    assert not thread.is_alive()
+    assert seconds < grace_seconds + 2
+    assert b"[DONE]" not in received
+    assert not engine.running
+    assert engine.storage.usage().held_pages == 0
+
+
+def test_cancelling_many_streams_at_once_leaves_the_rest_alone(client, engine, slow_backend):
+    serving = engine._settings.serving
+    body = long_chat(client, 50, stream=True)
+    kept_body = chat("kept", max_tokens=6)
+    kept_alone = client.post("/v1/chat/completions", json=kept_body).json()
+    slow_backend.delay = 0.02
+    cancelled = serving.most_active + serving.most_waiting - 1
+    with contextlib.ExitStack() as streams:
+        responses = [
+            streams.enter_context(client.stream("POST", "/v1/chat/completions", json=body))
+            for _ in range(cancelled)
+        ]
+        kept = {}
+        keeping = threading.Thread(
+            target=lambda: kept.update(client.post("/v1/chat/completions", json=kept_body).json())
+        )
+        keeping.start()
+        wait_until(lambda: sum(engine.counts()) == cancelled + 1)
+        paths = [f"/v1/requests/{r.headers['x-request-id']}/cancel" for r in responses]
+        answers = [None] * cancelled
+
+        def cancel(index):
+            answers[index] = client.post(paths[index]).json()["status"]
+
+        cancelling = [threading.Thread(target=cancel, args=(index,)) for index in range(cancelled)]
+        for thread in cancelling:
+            thread.start()
+        for thread in cancelling:
+            thread.join(10)
+            assert not thread.is_alive()
+        endings = [json.loads(events(response)[-1])["error"]["code"] for response in responses]
+    keeping.join(20)
+    assert answers == ["cancelling"] * cancelled
+    assert endings == ["cancelled"] * cancelled
+    assert kept["choices"] == kept_alone["choices"]
+    wait_until(lambda: engine.counts() == (0, 0))
+    assert engine.storage.usage().held_pages == 0

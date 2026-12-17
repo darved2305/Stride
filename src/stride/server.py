@@ -488,8 +488,10 @@ def create_app(service: Service, tenants: Callable[[], dict[str, Tenant]] | None
         )
 
     @app.get("/livez")
-    async def alive() -> dict:
-        return {"status": "ok"}
+    async def alive() -> JSONResponse:
+        if service.engine.failed:
+            return JSONResponse({"status": "failed"}, 503)
+        return JSONResponse({"status": "ok"})
 
     @app.get("/readyz")
     async def ready() -> JSONResponse:

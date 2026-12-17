@@ -72,6 +72,7 @@ class Engine:
         self._changed = threading.Condition()
         self._stopping = False
         self._thread: threading.Thread | None = None
+        self.failed = False
         self._next_expiry = 0.0
         self._budgets: dict[str, TokenBudget] = {}
         self.metrics = EngineMetrics()
@@ -277,6 +278,7 @@ class Engine:
                     if not worked:
                         self._changed.wait(self._seconds_until_work())
         except BaseException:
+            self.failed = True
             self._end_all("failed")
             raise
         self._end_all("cancelled")

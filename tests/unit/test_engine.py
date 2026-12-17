@@ -184,17 +184,21 @@ def test_slow_reader_is_paused_then_dropped(make_engine):
     assert slow.reason == "timeout"
 
 
-def test_failed_step_ends_its_requests_and_the_engine_continues(make_engine, backend, monkeypatch):
+@pytest.mark.parametrize("error", [RuntimeError("device lost"), MemoryError()])
+def test_failed_step_ends_its_requests_and_the_engine_continues(
+    make_engine, backend, monkeypatch, error
+):
     engine = make_engine()
     _, first = submit(engine, [1, 2], 5)
     with monkeypatch.context() as patch:
 
         def fail(batch):
-            raise RuntimeError("device lost")
+            raise error
 
         patch.setattr(backend, "score_batch", fail)
         engine.step()
     assert first.reason == "failed"
+    assert engine.storage.usage().held_pages == 0
     _, second = submit(engine, [1, 2], 5)
     drain(engine)
     assert second.reason == "length"
@@ -296,3 +300,56 @@ def test_clients_can_submit_and_cancel_while_tokens_are_chosen(make_engine, monk
     drain(engine)
     assert first.finish_reason == "cancelled"
     assert late[0].reason == "length"
+
+
+def test_a_paused_reader_can_still_be_cancelled(make_engine):
+    engine = make_engine(most_pending_events=2, stalled_seconds=1000)
+    ticket, paused = submit(engine, [1, 2], 30)
+    _, other = submit(engine, [3, 4], 2)
+    for _ in range(8):
+        engine.step()
+    assert len(paused.outputs) == 2
+    engine.cancel(ticket)
+    engine.step()
+    assert paused.reason == "cancelled"
+    drain(engine)
+    assert other.reason in ("length", "stop")
+    assert engine.storage.usage().held_pages == 0
+
+
+def test_stopping_waits_only_for_the_step_in_flight(make_engine, backend, monkeypatch):
+    scoring, resume = threading.Event(), threading.Event()
+    score_batch = backend.score_batch
+
+    def held_score_batch(batch):
+        scoring.set()
+        assert resume.wait(10)
+        return score_batch(batch)
+
+    monkeypatch.setattr(backend, "score_batch", held_score_batch)
+    engine = make_engine()
+    engine.start()
+    _, collector = submit(engine, [1, 2, 3], 30)
+    assert scoring.wait(10)
+    stopping = threading.Thread(target=engine.stop)
+    stopping.start()
+    stopping.join(0.2)
+    assert stopping.is_alive()
+    resume.set()
+    stopping.join(10)
+    assert not stopping.is_alive()
+    assert collector.reason == "cancelled"
+    assert engine.storage.usage().held_pages == 0
+
+
+def test_engines_can_start_and_stop_many_times(make_engine):
+    threads_before = threading.active_count()
+    for round_number in range(20):
+        engine = make_engine()
+        engine.start()
+        sampling = SamplingSettings(temperature=1.0, seed=round_number)
+        collectors = [submit(engine, [1, 2, index], 4, sampling)[1] for index in range(3)]
+        assert all(collector.ended.wait(20) for collector in collectors)
+        engine.stop()
+        assert engine.storage.usage().held_pages == 0
+        assert threading.active_count() == threads_before
