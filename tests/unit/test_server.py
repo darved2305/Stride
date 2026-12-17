@@ -681,3 +681,28 @@ def test_bad_token_id_prompts_are_refused(client, engine, prompt):
     response = client.post("/v1/completions", json={"model": MODEL, "prompt": prompt})
     assert response.status_code == 400
     assert engine.counts() == (0, 0)
+
+
+def test_waiting_streams_get_heartbeats(toy_spec, slow_backend):
+    serving = ServingSettings(capacity_pages=16, tokens_per_page=8, heartbeat_seconds=0.05)
+    engine = Engine(toy_spec, slow_backend, RuntimeSettings(serving=serving), 64)
+    body = {"model": MODEL, "prompt": "hello", "max_tokens": 4, "stream": True}
+    with serve(engine) as connection:
+        quiet = connection.post("/v1/completions", json=body).text
+        slow_backend.delay = 0.3
+        with connection.stream("POST", "/v1/completions", json=body) as response:
+            lines = response.read().decode().split("\n\n")
+        whole = connection.post("/v1/completions", json=body | {"stream": False})
+    assert lines.pop() == ""
+    first_data = next(index for index, line in enumerate(lines) if line.startswith("data: "))
+    assert first_data >= 3
+    assert set(lines[:first_data]) == {": keep-alive"}
+
+    def choices(parts):
+        return [json.loads(part[6:]).get("choices") for part in parts if part != "data: [DONE]"]
+
+    data = [line for line in lines if line.startswith("data: ")]
+    assert choices(data) == choices(quiet.split("\n\n")[:-1])
+    assert data[-1] == "data: [DONE]"
+    assert whole.status_code == 200
+    assert ": keep-alive" not in whole.text

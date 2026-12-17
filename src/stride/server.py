@@ -39,6 +39,7 @@ MOST_STOP_BYTES = 128
 MOST_TOKENIZERS = 2
 MOST_ENDED_REQUESTS = 1024
 SERVING_BACKENDS = tuple(name for name in BACKENDS if name != "numpy")
+HEARTBEAT = ": keep-alive\n\n"
 STATUS_BY_REASON = {"timeout": 504, "failed": 500, "cancelled": 503}
 
 
@@ -201,13 +202,24 @@ class Generation:
             self._ended(output.finish_reason)
         self._outputs.put_nowait(output)
 
-    async def outputs(self) -> AsyncIterator[Output]:
-        while True:
-            output = await self._outputs.get()
-            yield output
-            self._engine.acknowledge(self.ticket)
-            if output.finish_reason is not None:
-                return
+    async def outputs(self, heartbeat_seconds: float | None = None) -> AsyncIterator[Output | None]:
+        getting: asyncio.Future[Output] | None = None
+        try:
+            while True:
+                getting = getting or asyncio.ensure_future(self._outputs.get())
+                done, _ = await asyncio.wait((getting,), timeout=heartbeat_seconds)
+                if not done:
+                    yield None
+                    continue
+                output = getting.result()
+                getting = None
+                yield output
+                self._engine.acknowledge(self.ticket)
+                if output.finish_reason is not None:
+                    return
+        finally:
+            if getting is not None:
+                getting.cancel()
 
     def cancel(self) -> None:
         self._engine.cancel(self.ticket)
@@ -362,12 +374,15 @@ class ReplyFormat:
 
 
 async def stream_reply(
-    generation: Generation, reply: ReplyFormat, include_usage: bool
+    generation: Generation, reply: ReplyFormat, include_usage: bool, heartbeat_seconds: float
 ) -> AsyncIterator[str]:
     try:
         for content in reply.opening():
             yield server_event(content)
-        async for output in generation.outputs():
+        async for output in generation.outputs(heartbeat_seconds):
+            if output is None:
+                yield HEARTBEAT
+                continue
             if output.finish_reason in STATUS_BY_REASON:
                 status = STATUS_BY_REASON[output.finish_reason]
                 yield server_event(
@@ -466,7 +481,9 @@ def create_app(service: Service, tenants: Callable[[], dict[str, Tenant]] | None
             return JSONResponse(await whole_reply(request, generation, reply), headers=headers)
         include_usage = body.stream_options is not None and body.stream_options.include_usage
         return StreamingResponse(
-            stream_reply(generation, reply, include_usage),
+            stream_reply(
+                generation, reply, include_usage, service.settings.serving.heartbeat_seconds
+            ),
             media_type="text/event-stream",
             headers=headers | {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )

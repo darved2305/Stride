@@ -100,6 +100,7 @@ class ServingSettings:
     default_new_tokens: int = 128
     most_pending_events: int = 32
     stalled_seconds: float = 2.0
+    heartbeat_seconds: float = 15.0
     queue_seconds: float = 30.0
     request_seconds: float = 120.0
     prefix_sharing: bool = True
@@ -137,6 +138,7 @@ class ServingSettings:
             raise SettingsError("prefix_sharing must be true or false")
         for name in (
             "stalled_seconds",
+            "heartbeat_seconds",
             "queue_seconds",
             "request_seconds",
             "prefix_idle_seconds",
