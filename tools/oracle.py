@@ -234,9 +234,10 @@ def export_checkpoint(snapshot, destination):
     model = Qwen2ForCausalLM.from_pretrained(
         snapshot,
         local_files_only=True,
-        torch_dtype=torch.float32,
+        torch_dtype="auto",
         attn_implementation="eager",
-    ).eval()
+    )
+    model = model.to(torch.float32).eval()
     stop_ids = model.generation_config.eos_token_id
     text = text_fixtures(tokenizer)
     save_json(destination / "text.json", text)
