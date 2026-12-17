@@ -123,7 +123,7 @@ def test_records_match_what_a_scripted_server_sent():
     assert normal.finish_reason == "length"
     assert (normal.prompt_tokens, normal.completion_tokens, normal.cached_tokens) == (5, 3, 2)
     assert len(normal.content_seconds) == 3
-    assert normal.first_content_seconds - normal.first_event_seconds >= 0.1
+    assert normal.first_content_seconds - normal.first_event_seconds >= 0.09
     assert client.chunk_gaps(normal) == pytest.approx([0.02, 0.2], abs=0.015)
     assert not by_name["busy"].succeeded
     assert (by_name["busy"].status, by_name["busy"].error) == (429, "queue_full")

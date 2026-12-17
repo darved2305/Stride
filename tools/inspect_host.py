@@ -26,6 +26,11 @@ def sysctl(name: str) -> str | None:
     return run(["sysctl", "-n", name])
 
 
+def sysctl_number(name: str) -> int | None:
+    value = sysctl(name)
+    return int(value) if value is not None and value.isdigit() else None
+
+
 def core_groups() -> list[dict]:
     groups = []
     for level in range(int(sysctl("hw.nperflevels") or 0)):
@@ -64,8 +69,8 @@ def host_manifest() -> dict:
         "os_build": run(["sw_vers", "-buildVersion"]),
         "architecture": platform.machine(),
         "chip": sysctl("machdep.cpu.brand_string"),
-        "memory_bytes": int(sysctl("hw.memsize")),
-        "page_bytes": int(sysctl("hw.pagesize")),
+        "memory_bytes": sysctl_number("hw.memsize"),
+        "page_bytes": sysctl_number("hw.pagesize"),
         "core_groups": core_groups(),
         "low_power_mode": low_power_mode(),
         "power_source": power_source(),

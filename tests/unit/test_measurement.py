@@ -4,7 +4,8 @@ import pytest
 
 from bench.baselines import combine, summarize_llama
 from bench.generate import fixed_prompt, same_tokens, summarize_runs
-from bench.manifest import Measurement, measure, summarize, write_run
+from bench.manifest import Measurement, measure, run_manifest, summarize, write_run
+from tools import inspect_host
 
 
 class ManualClock:
@@ -128,3 +129,11 @@ def test_rounds_are_combined_by_their_median():
     combined = combine(rounds)
     assert combined["first_token_milliseconds"] == {"median": 2, "rounds": [3, 1, 2]}
     assert combined["decode_milliseconds_per_token"]["median"] == 8
+
+
+def test_run_record_works_where_host_tools_are_missing(monkeypatch):
+    monkeypatch.setattr(inspect_host, "run", lambda *arguments, **options: None)
+    host = run_manifest()["host"]
+    assert host["memory_bytes"] is None
+    assert host["page_bytes"] is None
+    json.dumps(host)
