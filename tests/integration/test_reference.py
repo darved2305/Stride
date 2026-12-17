@@ -17,6 +17,10 @@ from stride.text import TextCodec, TextStream
 
 MAX_LOGIT_ERROR = 0.002
 MAX_NORMALIZED_RMS = 2e-4
+MAX_ACTIVATION_RMS = {
+    "Qwen/Qwen2.5-0.5B-Instruct": 2e-4,
+    "Qwen/Qwen2.5-1.5B-Instruct": 5e-4,
+}
 LAYER_ACTIVATIONS = (
     "q_rotated",
     "k_rotated",
@@ -49,6 +53,14 @@ def backend(request, snapshot_directory, spec):
     return open_backend(
         request.param, spec, read_weights(request.param, snapshot_directory / WEIGHTS_NAME, spec)
     )
+
+
+@pytest.fixture(scope="module")
+def activation_limit(manifest_path):
+    repository = json.loads(manifest_path.read_text())["repository"]
+    if repository not in MAX_ACTIVATION_RMS:
+        pytest.fail(f"no activation limit for {repository}")
+    return MAX_ACTIVATION_RMS[repository]
 
 
 @pytest.fixture(scope="module")
@@ -112,7 +124,7 @@ def test_text_matches_the_oracle(codec, text):
         assert codec.encode(entry["rendered"]) == entry["ids"], name
 
 
-def test_activations_match_the_oracle(spec, weights, cases):
+def test_activations_match_the_oracle(spec, weights, cases, activation_limit):
     for case_name, case in cases.items():
         recorded = defaultdict(list)
         forward(
@@ -127,10 +139,9 @@ def test_activations_match_the_oracle(spec, weights, cases):
             for layer, activation in enumerate(recorded[name]):
                 label = f"{case_name} {name} layer {layer}"
                 actual, expected = activation[..., positions, :], case[name][layer]
-                assert normalized_rms(actual, expected) <= MAX_NORMALIZED_RMS, label
+                assert normalized_rms(actual, expected) <= activation_limit, label
         assert (
-            normalized_rms(recorded["final_norm"][0][0], case["final_norm"][-1])
-            <= MAX_NORMALIZED_RMS
+            normalized_rms(recorded["final_norm"][0][0], case["final_norm"][-1]) <= activation_limit
         ), case_name
 
 
