@@ -61,6 +61,16 @@ class Chunk:
         )
 
 
+def common_pages(first: list[int], second: list[int], most_tokens: int, page_tokens: int) -> int:
+    pages = 0
+    for start in range(0, most_tokens - page_tokens + 1, page_tokens):
+        end = start + page_tokens
+        if first[start:end] != second[start:end]:
+            break
+        pages += 1
+    return pages
+
+
 class Scheduler:
     def __init__(self, storage: PagedStorage, settings: ServingSettings):
         self._storage = storage
@@ -108,13 +118,30 @@ class Scheduler:
             sequence.most_cached_tokens, sequence.history, sequence.tenant.name
         )
 
+    def waits_for_shared_prompt(self, sequence: Sequence) -> bool:
+        if not self._settings.prefix_sharing:
+            return False
+        page_tokens = self._settings.tokens_per_page
+        for other in self.active:
+            if other.tenant.name != sequence.tenant.name or other.fed_tokens >= other.prompt_tokens:
+                continue
+            most_tokens = min(other.prompt_tokens, sequence.prompt_tokens - 1)
+            shared = common_pages(other.history, sequence.history, most_tokens, page_tokens)
+            if other.fed_tokens < shared * page_tokens:
+                return True
+        return False
+
     def next_in_line(self) -> list[Sequence]:
         active = Counter(sequence.tenant.name for sequence in self.active if sequence.tenant.name)
         first = {}
         for sequence in self.waiting:
             name = sequence.tenant.name
-            if active[name] < self._settings.most_active_per_tenant:
-                first.setdefault(name, sequence)
+            if (
+                name not in first
+                and active[name] < self._settings.most_active_per_tenant
+                and not self.waits_for_shared_prompt(sequence)
+            ):
+                first[name] = sequence
         return sorted(
             first.values(),
             key=lambda sequence: (

@@ -199,3 +199,72 @@ def test_failed_batch_can_be_rolled_back_next_to_shared_pages(toy_spec, toy_weig
         backend.score_batch([BatchItem(ids[8:], cache, 1), BatchItem([10**6], other, 1)])
     assert cache.committed_tokens == 8
     assert storage.open_shared(12, ids, "a").committed_tokens == 8
+
+
+def test_requests_arriving_together_compute_a_shared_prompt_once(toy_spec, backend):
+    generator = np.random.default_rng(1)
+    system = generator.integers(0, 60, 40).tolist()
+    questions = [generator.integers(0, 60, 3).tolist() for _ in range(4)]
+    alone = []
+    for question in questions:
+        engine = make_engine(toy_spec, backend, prompt_rows_per_request=8)
+        alone.append(run(engine, system + question, 6)[0])
+    engine = make_engine(toy_spec, backend, prompt_rows_per_request=8)
+    replies = []
+    for question in questions:
+        outputs = []
+        engine.submit(
+            system + question, 6, SamplingSettings(), TextStream(LetterCodec(), ()), outputs.append
+        )
+        replies.append(outputs)
+    for _ in range(1000):
+        if not engine.step():
+            break
+    assert ["".join(output.text for output in outputs) for outputs in replies] == alone
+    assert [outputs[-1].reused_tokens for outputs in replies] == [0, 40, 40, 40]
+    assert engine.metrics.tokens["prompt"] == 43 + 3 * 3
+    assert engine.storage.usage().held_pages == 0
+
+
+def test_a_different_key_does_not_wait_for_a_shared_prompt(toy_spec, backend):
+    engine = make_engine(toy_spec, backend, prompt_rows_per_request=8)
+    ids = list(range(40))
+    stream = TextStream(LetterCodec(), ())
+    engine.submit(ids, 2, SamplingSettings(), stream, lambda output: None, Tenant("a"))
+    engine.step()
+    engine.submit(ids, 2, SamplingSettings(), stream, lambda output: None, Tenant("b"))
+    engine.step()
+    assert engine.counts() == (2, 0)
+
+
+def test_many_overlapping_requests_at_once_match_no_sharing(toy_spec, toy_weights):
+    backend = open_backend("cpu-scalar", toy_spec, toy_weights)
+    generator = np.random.default_rng(2)
+    system = generator.integers(0, 60, 30).tolist()
+    prompts = [
+        system[: int(generator.integers(0, 31))]
+        + generator.integers(0, 60, int(generator.integers(1, 12))).tolist()
+        for _ in range(24)
+    ]
+
+    def replies(engine):
+        collected = []
+        for index, prompt in enumerate(prompts):
+            outputs = []
+            stream = TextStream(LetterCodec(), ())
+            tenant = Tenant("ab"[index % 2])
+            engine.submit(prompt, 6, SamplingSettings(), stream, outputs.append, tenant)
+            collected.append(outputs)
+        for _ in range(5000):
+            if not engine.step():
+                break
+        assert engine.counts() == (0, 0)
+        return ["".join(output.text for output in outputs) for outputs in collected]
+
+    sharing = make_engine(toy_spec, backend, prompt_rows_per_request=5, most_waiting=40)
+    separate = make_engine(
+        toy_spec, backend, prompt_rows_per_request=5, most_waiting=40, prefix_sharing=False
+    )
+    assert replies(sharing) == replies(separate)
+    assert sharing.metrics.tokens["reused"] > 100
+    assert sharing.storage.usage().held_pages == 0

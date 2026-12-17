@@ -17,8 +17,8 @@ def make_scheduler(toy_spec, **changes):
     return Scheduler(storage, settings), storage
 
 
-def make_sequence(prompt_tokens, new_tokens=4):
-    return Sequence(list(range(prompt_tokens)), new_tokens, SamplingSettings(), None)
+def make_sequence(prompt_tokens, new_tokens=4, first=0):
+    return Sequence(list(range(first, first + prompt_tokens)), new_tokens, SamplingSettings(), None)
 
 
 def run(chunks):
@@ -36,7 +36,7 @@ def shape(chunks, sequences):
 
 def test_prompts_are_split_and_decoding_goes_first(toy_spec):
     scheduler, _ = make_scheduler(toy_spec)
-    sequences = [make_sequence(3), make_sequence(20), make_sequence(10)]
+    sequences = [make_sequence(3), make_sequence(20, first=100), make_sequence(10, first=200)]
     for sequence in sequences:
         scheduler.submit(sequence)
     seen = []
@@ -69,8 +69,8 @@ def test_every_step_advances_every_decoding_sequence_within_the_row_limit(toy_sp
     generator = np.random.default_rng(0)
     scheduler, storage = make_scheduler(toy_spec, rows_per_step=6, most_active=4, most_waiting=50)
     sequences = [
-        make_sequence(int(generator.integers(1, 30)), int(generator.integers(1, 12)))
-        for _ in range(40)
+        make_sequence(int(generator.integers(1, 30)), int(generator.integers(1, 12)), 50 * index)
+        for index in range(40)
     ]
     for sequence in sequences:
         scheduler.submit(sequence)
@@ -99,7 +99,8 @@ def test_every_step_advances_every_decoding_sequence_within_the_row_limit(toy_sp
 
 def test_first_waiting_request_is_never_overtaken(toy_spec):
     scheduler, _ = make_scheduler(toy_spec)
-    large, blocked, small = make_sequence(40), make_sequence(40), make_sequence(2)
+    large = make_sequence(40)
+    blocked, small = make_sequence(40, first=100), make_sequence(2, first=200)
     for sequence in (large, blocked, small):
         scheduler.submit(sequence)
     scheduler.plan()
@@ -131,3 +132,16 @@ def test_paused_sequences_are_skipped(toy_spec):
     run(scheduler.plan())
     first.paused = True
     assert [chunk.sequence for chunk in scheduler.plan()] == [second]
+
+
+def test_a_request_waits_while_its_prompt_pages_are_still_being_computed(toy_spec):
+    scheduler, _ = make_scheduler(toy_spec, capacity_pages=16)
+    owner, follower, other = make_sequence(20), make_sequence(19), make_sequence(19, first=50)
+    for sequence in (owner, follower, other):
+        scheduler.submit(sequence)
+    seen = []
+    for _ in range(3):
+        chunks = scheduler.plan()
+        seen.append(shape(chunks, [owner, follower, other]))
+        run(chunks)
+    assert seen == [[(0, 8), (2, 8)], [(0, 8), (2, 8)], [(0, 4), (2, 3), (1, 8)]]
