@@ -32,6 +32,8 @@ STOP_SECONDS = 20
 DRAIN_SECONDS = 30
 SAMPLE_SECONDS = 2.0
 OPEN_STREAM_SECONDS = 180.0
+QUESTION_CHARACTERS = 4000
+SHARED_QUESTION_CHARACTERS = 2000
 
 
 @dataclass
@@ -56,7 +58,8 @@ def make_body(kind: str, generator: np.random.Generator, text: str, model: str) 
         start = int(generator.integers(0, len(text) - length))
         return text[start : start + length]
 
-    messages = [{"role": "user", "content": passage(4000)}]
+    longest = SHARED_QUESTION_CHARACTERS if kind == "shared" else QUESTION_CHARACTERS
+    messages = [{"role": "user", "content": passage(longest)}]
     if kind == "shared":
         start = int(generator.integers(0, 4)) * 5000
         messages.insert(0, {"role": "system", "content": text[start : start + 4000]})
