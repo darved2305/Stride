@@ -78,7 +78,7 @@ class ChatBody(GenerationBody):
 
 
 class CompletionBody(GenerationBody):
-    prompt: StrictStr
+    prompt: StrictStr | Annotated[list[StrictInt], Field(min_length=1)]
 
 
 class ApiError(Exception):
@@ -248,7 +248,11 @@ class Service:
         self._tokenizers = asyncio.Semaphore(MOST_TOKENIZERS)
 
     async def start(
-        self, request_id: str, body: GenerationBody, text: str | list[dict], tenant: Tenant
+        self,
+        request_id: str,
+        body: GenerationBody,
+        text: str | list[dict] | list[int],
+        tenant: Tenant,
     ) -> Generation:
         if body.model != self.model:
             raise ApiError(404, "model_not_found", f"this server only has {self.model}")
@@ -269,8 +273,13 @@ class Service:
         )
 
         def encode() -> list[int]:
-            rendered = text if isinstance(text, str) else self.codec.render_chat(text)
-            return self.codec.encode(rendered)
+            if isinstance(text, str):
+                return self.codec.encode(text)
+            if all(isinstance(item, int) for item in text):
+                if not all(0 <= item < self.codec.mapped_tokens for item in text):
+                    raise TextError("the prompt has a token ID the tokenizer does not have")
+                return list(text)
+            return self.codec.encode(self.codec.render_chat(text))
 
         try:
             async with self._tokenizers:
@@ -447,7 +456,9 @@ def create_app(service: Service, tenants: Callable[[], dict[str, Tenant]] | None
     def tenant_of(request: Request) -> Tenant:
         return getattr(request.state, "tenant", ANONYMOUS)
 
-    async def respond(request: Request, body: GenerationBody, text: str | list[dict], chat: bool):
+    async def respond(
+        request: Request, body: GenerationBody, text: str | list[dict] | list[int], chat: bool
+    ):
         reply = ReplyFormat(chat, service.model)
         generation = await service.start(reply.request_id, body, text, tenant_of(request))
         headers = {"X-Request-Id": reply.request_id}

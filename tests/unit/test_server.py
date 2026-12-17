@@ -665,3 +665,19 @@ def test_cancelling_many_streams_at_once_leaves_the_rest_alone(client, engine, s
     assert kept["choices"] == kept_alone["choices"]
     wait_until(lambda: engine.counts() == (0, 0))
     assert engine.storage.usage().held_pages == 0
+
+
+def test_completions_accept_token_ids(client):
+    text = "hello there"
+    by_text = client.post("/v1/completions", json={"model": MODEL, "prompt": text}).json()
+    ids = ToyCodec().encode(text)
+    by_ids = client.post("/v1/completions", json={"model": MODEL, "prompt": ids}).json()
+    assert by_ids["choices"] == by_text["choices"]
+    assert by_ids["usage"] == by_text["usage"] | {"prompt_tokens_details": {"cached_tokens": 8}}
+
+
+@pytest.mark.parametrize("prompt", [[], [-1], [64], [1, 2.0], [1, "2"], [True]])
+def test_bad_token_id_prompts_are_refused(client, engine, prompt):
+    response = client.post("/v1/completions", json={"model": MODEL, "prompt": prompt})
+    assert response.status_code == 400
+    assert engine.counts() == (0, 0)
