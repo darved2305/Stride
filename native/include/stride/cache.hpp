@@ -2,9 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <string_view>
 
 #include "stride/pages.hpp"
@@ -75,6 +77,12 @@ public:
                                             std::span<const std::int64_t> prompt,
                                             std::string_view scope);
     std::size_t drop_idle(double idle_seconds) { return pages_->drop_idle(idle_seconds); }
+    std::map<std::string, std::size_t, std::less<>> idle_pages_by_scope() const {
+        return pages_->idle_pages_by_scope();
+    }
+    std::size_t trim_scope(std::string_view scope, std::size_t most_idle_pages) {
+        return pages_->trim_scope(scope, most_idle_pages);
+    }
     PoolUsage usage() const { return pages_->usage(); }
     std::size_t storage_bytes() const { return storage_.bytes(); }
 

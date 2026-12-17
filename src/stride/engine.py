@@ -228,9 +228,12 @@ class Engine:
 
     def _drop_old_prefixes(self, now: float) -> None:
         if now >= self._next_expiry:
-            most_idle = self._settings.serving.prefix_idle_seconds
-            self.storage.drop_idle(most_idle)
-            self._next_expiry = now + min(EXPIRY_SECONDS, most_idle)
+            serving = self._settings.serving
+            self.storage.drop_idle(serving.prefix_idle_seconds)
+            for scope, pages in self.storage.idle_pages_by_scope().items():
+                if scope and pages > serving.most_idle_pages_per_tenant:
+                    self.storage.trim_scope(scope, serving.most_idle_pages_per_tenant)
+            self._next_expiry = now + min(EXPIRY_SECONDS, serving.prefix_idle_seconds)
 
     def _seconds_until_work(self) -> float | None:
         if self._tickets:

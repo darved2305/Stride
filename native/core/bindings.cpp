@@ -271,6 +271,9 @@ void bind_metal(py::module_& module) {
              py::arg("prompt"), py::arg("scope"), py::keep_alive<0, 1>())
         .def("drop_idle", &PagedStorage::drop_idle, py::arg("idle_seconds"),
              py::call_guard<py::gil_scoped_release>())
+        .def("idle_pages_by_scope", &PagedStorage::idle_pages_by_scope)
+        .def("trim_scope", &PagedStorage::trim_scope, py::arg("scope"),
+             py::arg("most_idle_pages"))
         .def("usage", &PagedStorage::usage)
         .def("contents",
              [](const PagedStorage& storage) {
@@ -383,6 +386,9 @@ PYBIND11_MODULE(_native, module) {
              py::arg("prompt"), py::arg("scope"))
         .def("drop_idle", &stride::PagedStorage::drop_idle, py::arg("idle_seconds"),
              py::call_guard<py::gil_scoped_release>())
+        .def("idle_pages_by_scope", &stride::PagedStorage::idle_pages_by_scope)
+        .def("trim_scope", &stride::PagedStorage::trim_scope, py::arg("scope"),
+             py::arg("most_idle_pages"))
         .def("usage", &stride::PagedStorage::usage)
         .def_property_readonly("storage_bytes", &stride::PagedStorage::storage_bytes);
 

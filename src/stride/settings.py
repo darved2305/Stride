@@ -107,6 +107,7 @@ class ServingSettings:
     prefix_idle_seconds: float = 600.0
     most_active_per_tenant: int = 6
     most_open_per_tenant: int = 12
+    most_idle_pages_per_tenant: int = 256
     most_passes: int = 8
     decode_row_cost: float = 10.0
     sampling_threads: int = 4
@@ -126,6 +127,7 @@ class ServingSettings:
                 "most_pending_events",
                 "most_active_per_tenant",
                 "most_open_per_tenant",
+                "most_idle_pages_per_tenant",
                 "most_passes",
                 "sampling_threads",
             ),

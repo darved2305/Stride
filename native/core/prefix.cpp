@@ -56,7 +56,8 @@ const PrefixNode* PrefixIndex::extend(std::string_view scope, const PrefixNode* 
         nodes_
             .emplace(Key{wanted.parent, std::string(wanted.scope),
                          {page_tokens.begin(), page_tokens.end()}},
-                     PrefixNode{next_id_, parent, index + 1, {}})
+                     PrefixNode{next_id_, parent, index + 1, {},
+                                std::string(parent == nullptr ? scope : parent->scope)})
             .first;
     try {
         pool_.share(sequence, index);
@@ -92,6 +93,11 @@ bool PrefixIndex::evict(std::size_t pages, std::span<const PrefixNode* const> ke
     if (idle.size() < pages) {
         return false;
     }
+    erase_oldest(std::move(idle), pages);
+    return true;
+}
+
+void PrefixIndex::erase_oldest(std::vector<Nodes::iterator> idle, std::size_t pages) {
     std::ranges::sort(idle, [](Nodes::iterator left, Nodes::iterator right) {
         const PrefixNode& a = left->second;
         const PrefixNode& b = right->second;
@@ -100,7 +106,31 @@ bool PrefixIndex::evict(std::size_t pages, std::span<const PrefixNode* const> ke
     for (std::size_t index = 0; index < pages; ++index) {
         erase(idle[index]);
     }
-    return true;
+}
+
+std::map<std::string, std::size_t, std::less<>> PrefixIndex::idle_pages_by_scope() const {
+    std::map<std::string, std::size_t, std::less<>> counts;
+    for (const auto& [key, entry] : nodes_) {
+        if (pool_.is_idle(entry.page)) {
+            ++counts[entry.scope];
+        }
+    }
+    return counts;
+}
+
+std::size_t PrefixIndex::trim_scope(std::string_view scope, std::size_t most_idle_pages) {
+    std::vector<Nodes::iterator> idle;
+    for (auto node = nodes_.begin(); node != nodes_.end(); ++node) {
+        if (node->second.scope == scope && pool_.is_idle(node->second.page)) {
+            idle.push_back(node);
+        }
+    }
+    if (idle.size() <= most_idle_pages) {
+        return 0;
+    }
+    const std::size_t pages = idle.size() - most_idle_pages;
+    erase_oldest(std::move(idle), pages);
+    return pages;
 }
 
 std::size_t PrefixIndex::drop_idle(Time now, double idle_seconds) {

@@ -250,6 +250,41 @@ void test_old_prefixes_expire_from_the_end() {
         [&] { pages->drop_idle(std::numeric_limits<double>::quiet_NaN()); });
 }
 
+std::size_t idle_in(const SharedPages& pages, std::string_view scope) {
+    const auto counts = pages.idle_pages_by_scope();
+    const auto found = counts.find(scope);
+    return found == counts.end() ? 0 : found->second;
+}
+
+void test_each_scope_keeps_at_most_its_idle_pages() {
+    const auto pages = make_pages(16, 4);
+    run_and_publish(*pages, count_up(8, 100), "a");
+    run_and_publish(*pages, count_up(8, 200), "a");
+    run_and_publish(*pages, count_up(12, 300), "b");
+    check(idle_in(*pages, "a") == 4);
+    check(idle_in(*pages, "b") == 3);
+    check(pages->idle_pages_by_scope().size() == 2);
+    check(pages->trim_scope("a", 4) == 0);
+    check(pages->trim_scope("missing", 0) == 0);
+    check(pages->trim_scope("a", 2) == 2);
+    check(pages->usage().idle_pages == 5);
+    check(reused(*pages, count_up(9, 100), "a") == 0);
+    check(reused(*pages, count_up(9, 200), "a") == 8);
+    check(pages->trim_scope("a", 1) == 1);
+    check(reused(*pages, count_up(9, 200), "a") == 4);
+    check(reused(*pages, count_up(13, 300), "b") == 12);
+    {
+        const auto holder = pages->open_shared(13, count_up(13, 300), "b");
+        check(holder->committed_tokens() == 12);
+        check(pages->trim_scope("b", 0) == 0);
+        check(idle_in(*pages, "b") == 0);
+    }
+    check(idle_in(*pages, "b") == 3);
+    check(pages->trim_scope("b", 0) == 3);
+    check(reused(*pages, count_up(13, 300), "b") == 0);
+    check(pages->usage().idle_pages == 1);
+}
+
 void test_invalid_sharing_is_rejected() {
     PagePool pool(4, 4);
     const SequenceId sequence = *pool.open(8);
@@ -326,6 +361,7 @@ void test_random_actions_keep_every_history_intact(std::mt19937& generator) {
     std::size_t reused_tokens = 0;
     std::size_t failed_allocations = 0;
     std::size_t evictions = 0;
+    std::size_t trims = 0;
     for (int round = 0; round < 60; ++round) {
         const std::size_t capacity = pick(generator, 1, 14);
         const std::size_t page_tokens = std::size_t{1} << pick(generator, 0, 3);
@@ -424,11 +460,24 @@ void test_random_actions_keep_every_history_intact(std::mt19937& generator) {
                 } else {
                     clients.erase(clients.begin() + static_cast<std::ptrdiff_t>(index));
                 }
-            } else if (choice == 99) {
+            } else if (choice == 99 && pick(generator, 0, 1) == 0) {
                 pages->drop_idle(0);
                 check(pages->usage().idle_pages == 0);
+            } else if (choice == 99) {
+                const std::string scope(1, static_cast<char>('a' + pick(generator, 0, 1)));
+                const std::size_t most = pick(generator, 0, 3);
+                const std::size_t before = idle_in(*pages, scope);
+                const std::size_t trimmed = pages->trim_scope(scope, most);
+                check(trimmed == (before > most ? before - most : 0));
+                check(idle_in(*pages, scope) == std::min(before, most));
+                trims += trimmed;
             }
             const PoolUsage usage = pages->usage();
+            std::size_t idle_by_scope = 0;
+            for (const auto& [scope, count] : pages->idle_pages_by_scope()) {
+                idle_by_scope += count;
+            }
+            check(idle_by_scope == usage.idle_pages);
             check(usage.free_pages + usage.held_pages + usage.idle_pages +
                       usage.unscrubbed_pages ==
                   capacity);
@@ -444,8 +493,9 @@ void test_random_actions_keep_every_history_intact(std::mt19937& generator) {
         check(pages->usage().free_pages == capacity);
         check(std::ranges::all_of(storage, [](std::uint64_t cell) { return cell == 0; }));
     }
-    std::printf("reused %zu tokens, %zu failed allocations, %zu evictions\n", reused_tokens,
-                failed_allocations, evictions);
+    std::printf("reused %zu tokens, %zu failed allocations, %zu evictions, %zu trimmed\n",
+                reused_tokens, failed_allocations, evictions, trims);
+    check(trims > 0);
     check(reused_tokens > 10000);
     check(failed_allocations > 1000);
     check(evictions > 1000);
@@ -500,6 +550,7 @@ int main() {
     test_pages_in_use_are_never_evicted();
     test_a_match_is_not_evicted_to_make_its_own_room();
     test_old_prefixes_expire_from_the_end();
+    test_each_scope_keeps_at_most_its_idle_pages();
     test_invalid_sharing_is_rejected();
     test_unsharing_leaves_the_page_with_its_sequence();
     test_publishing_during_a_step_changes_nothing();

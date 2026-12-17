@@ -9,6 +9,7 @@ from stride.generation import RequestError, generate
 from stride.runtime import open_backend
 from stride.sampling import SamplingSettings
 from stride.settings import RuntimeSettings, ServingSettings
+from stride.tenants import ANONYMOUS, Tenant
 from stride.text import TextStream
 
 
@@ -353,3 +354,29 @@ def test_engines_can_start_and_stop_many_times(make_engine):
         engine.stop()
         assert engine.storage.usage().held_pages == 0
         assert threading.active_count() == threads_before
+
+
+def test_each_key_keeps_a_bounded_share_of_cached_prompts(make_engine):
+    clock = Clock()
+    engine = make_engine(clock, most_idle_pages_per_tenant=3, capacity_pages=32)
+    named, anonymous = Tenant("a"), ANONYMOUS
+    prompts = [[first] * 17 for first in (1, 2, 3)]
+    for tenant in (named, anonymous):
+        for prompt in prompts:
+            collector = Collector()
+            engine.submit(
+                prompt, 1, SamplingSettings(), TextStream(LetterCodec()), collector, tenant
+            )
+            drain(engine)
+            clock.now += 0.1
+    assert engine.storage.idle_pages_by_scope() == {"": 6, "a": 6}
+    clock.now += 1.0
+    engine.step()
+    assert engine.storage.idle_pages_by_scope() == {"": 6, "a": 3}
+    reused = []
+    for prompt in prompts:
+        collector = Collector()
+        engine.submit(prompt, 1, SamplingSettings(), TextStream(LetterCodec()), collector, named)
+        drain(engine)
+        reused.append(collector.outputs[-1].reused_tokens)
+    assert reused == [0, 8, 16]

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -140,6 +141,8 @@ public:
                                                std::span<const std::int64_t> prompt,
                                                std::string_view scope);
     std::size_t drop_idle(double idle_seconds);
+    std::map<std::string, std::size_t, std::less<>> idle_pages_by_scope() const;
+    std::size_t trim_scope(std::string_view scope, std::size_t most_idle_pages);
     PoolUsage usage() const;
 
 private:

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <span>
 #include <string>
@@ -18,6 +19,7 @@ struct PrefixNode {
     const PrefixNode* parent;
     std::size_t depth;
     PageHandle page;
+    std::string scope;
     mutable std::chrono::steady_clock::time_point last_used{};
 };
 
@@ -34,6 +36,8 @@ public:
     void touch(const PrefixNode* last, Time now) const noexcept;
     bool evict(std::size_t pages, std::span<const PrefixNode* const> keep);
     std::size_t drop_idle(Time now, double idle_seconds);
+    std::map<std::string, std::size_t, std::less<>> idle_pages_by_scope() const;
+    std::size_t trim_scope(std::string_view scope, std::size_t most_idle_pages);
     std::size_t size() const { return nodes_.size(); }
 
 private:
@@ -61,6 +65,7 @@ private:
     static KeyView key(std::string_view scope, const PrefixNode* parent,
                        std::span<const std::int64_t> page_tokens);
     void erase(Nodes::iterator node);
+    void erase_oldest(std::vector<Nodes::iterator> idle, std::size_t pages);
 
     PagePool& pool_;
     Nodes nodes_;

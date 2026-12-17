@@ -372,6 +372,18 @@ std::size_t SharedPages::drop_idle(double idle_seconds) {
     return dropped;
 }
 
+std::map<std::string, std::size_t, std::less<>> SharedPages::idle_pages_by_scope() const {
+    const std::scoped_lock lock(in_use_);
+    return prefixes_->idle_pages_by_scope();
+}
+
+std::size_t SharedPages::trim_scope(std::string_view scope, std::size_t most_idle_pages) {
+    const std::scoped_lock lock(in_use_);
+    const std::size_t dropped = prefixes_->trim_scope(scope, most_idle_pages);
+    scrub_released();
+    return dropped;
+}
+
 PoolUsage SharedPages::usage() const {
     const std::scoped_lock lock(in_use_);
     return pool_.usage();
