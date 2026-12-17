@@ -50,6 +50,8 @@ def test_missing_values_use_defaults(tmp_path):
         '{"gpu": {"working_set_fraction": 1.5}}',
         '{"gpu": {"working_set_fraction": NaN}}',
         '{"gpu": {"working_set_fraction": "1"}}',
+        '{"gpu": {"decode_split_keys": 0}}',
+        '{"gpu": {"decode_splits": 0}}',
         '{"gpu": {"rotary_prompt": 1}}',
         '{"gpu": {"rotary_decode": 0}}',
         '{"gpu": {"rotary_pairs": 8}}',

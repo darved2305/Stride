@@ -23,6 +23,8 @@ struct Tuning {
     std::size_t prompt_rows_per_submission;
     std::size_t attention_score_bytes;
     std::size_t decode_threads_per_head;
+    std::size_t decode_split_keys;
+    std::size_t decode_splits;
     std::size_t quantized_group;
     std::size_t direct_rows;
     std::size_t direct_projection_rows;

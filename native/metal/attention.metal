@@ -1,90 +1,164 @@
+inline float4 join_groups(uint index, uint groups, threadgroup const float* largest_scores,
+                          threadgroup const float* normalizers,
+                          threadgroup const float4* weighted_values, thread float& merged,
+                          thread float& total) {
+    merged = -MAXFLOAT;
+    for (uint part = 0; part < groups; ++part) {
+        merged = max(merged, largest_scores[part]);
+    }
+    total = 0;
+    float4 sum = 0;
+    for (uint part = 0; part < groups; ++part) {
+        const float rescale = exp(largest_scores[part] - merged);
+        total += normalizers[part] * rescale;
+        sum += weighted_values[part * HEAD_VECTORS + index] * rescale;
+    }
+    return sum;
+}
+
 kernel void attend_rows(device const float* q [[buffer(0)]],
                         device const float* k [[buffer(1)]],
                         device const stored* v [[buffer(2)]],
                         device stored* output [[buffer(3)]],
                         constant AttentionShape& shape [[buffer(4)]],
+                        constant uint& split_keys [[buffer(5)]],
                         device const uint* pages [[buffer(6), function_constant(kPaged)]],
+                        device float2* partial_stats [[buffer(7)]],
+                        device float4* partial_values [[buffer(8)]],
                         threadgroup float* largest_scores [[threadgroup(0)]],
                         threadgroup float* normalizers [[threadgroup(1)]],
                         threadgroup float4* weighted_values [[threadgroup(2)]],
-                        uint2 position [[threadgroup_position_in_grid]],
-                        uint thread_index [[thread_index_in_threadgroup]],
-                        uint2 group_size [[threads_per_threadgroup]],
+                        uint3 position [[threadgroup_position_in_grid]],
+                        uint3 grid [[threadgroups_per_grid]],
                         uint group [[simdgroup_index_in_threadgroup]],
                         uint groups [[simdgroups_per_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint streams = 32 / HEAD_LANES;
+    constexpr uint slices = (HEAD_VECTORS + HEAD_LANES - 1) / HEAD_LANES;
+    const uint slice = lane % HEAD_LANES;
+    const uint stream = lane / HEAD_LANES;
     const uint width = HEAD_VECTORS * 4;
-    const uint threads = group_size.x;
     const uint query_head = position.x;
     const uint row = position.y;
-    const uint query_offset = (row * shape.query_heads + query_head) * width;
+    const uint head_row = row * shape.query_heads + query_head;
     const uint kv_head = query_head / (shape.query_heads / shape.kv_heads);
     const uint cache_offset = kv_head * shape.capacity_tokens * width;
-    device const packed_float4* query =
-        reinterpret_cast<device const packed_float4*>(q + query_offset);
     device const packed_float4* keys =
         reinterpret_cast<device const packed_float4*>(k + cache_offset);
     device const packed_vec<stored, 4>* values =
         reinterpret_cast<device const packed_vec<stored, 4>*>(v + cache_offset);
+    device const packed_float4* queries =
+        reinterpret_cast<device const packed_float4*>(q + head_row * width);
     const uint visible_keys = shape.cached_tokens + row + 1;
+    const uint splits = min(grid.z, (visible_keys + split_keys - 1) / split_keys);
+    const uint chunk_keys = (visible_keys + splits - 1) / splits;
+    const uint first_key = position.z < splits ? position.z * chunk_keys : visible_keys;
+    const uint last_key = min(first_key + chunk_keys, visible_keys);
     const float scale = rsqrt(float(width));
 
-    float4 scaled_query[HEAD_VECTORS];
-    float4 weighted[HEAD_VECTORS];
-    for (uint index = 0; index < HEAD_VECTORS; ++index) {
-        scaled_query[index] = float4(query[index]) * scale;
-        weighted[index] = 0;
+    float4 query[slices];
+    float4 weighted[slices];
+    for (uint part = 0; part < slices; ++part) {
+        const uint index = slice + part * HEAD_LANES;
+        query[part] = index < HEAD_VECTORS ? float4(queries[index]) * scale : 0;
+        weighted[part] = 0;
     }
     float largest = -MAXFLOAT;
     float normalizer = 0;
-    for (uint key = thread_index; key < visible_keys; key += threads) {
-        const uint first_vector = stored_row(pages, key) * HEAD_VECTORS;
-        device const packed_float4* key_vectors = keys + first_vector;
-        device const packed_vec<stored, 4>* value_vectors = values + first_vector;
+    for (uint base = first_key + group * streams; base < last_key; base += groups * streams) {
+        const uint key = base + stream;
+        const bool present = key < last_key;
+        const uint first_vector = (present ? stored_row(pages, key) : 0) * HEAD_VECTORS;
         float score = 0;
-        for (uint index = 0; index < HEAD_VECTORS; ++index) {
-            score += dot(scaled_query[index], float4(key_vectors[index]));
+        for (uint part = 0; part < slices; ++part) {
+            const uint index = slice + part * HEAD_LANES;
+            if (present && index < HEAD_VECTORS) {
+                score += dot(query[part], float4(keys[first_vector + index]));
+            }
         }
-        const float merged = max(largest, score);
-        const float rescale = exp(largest - merged);
-        const float weight = exp(score - merged);
-        normalizer = rescale * normalizer + weight;
-        for (uint index = 0; index < HEAD_VECTORS; ++index) {
-            weighted[index] = rescale * weighted[index] + weight * float4(value_vectors[index]);
+        for (uint offset = HEAD_LANES / 2; offset > 0; offset /= 2) {
+            score += simd_shuffle_xor(score, offset);
+        }
+        if (present) {
+            const float merged = max(largest, score);
+            const float rescale = exp(largest - merged);
+            const float weight = exp(score - merged);
+            normalizer = rescale * normalizer + weight;
+            for (uint part = 0; part < slices; ++part) {
+                const uint index = slice + part * HEAD_LANES;
+                const float4 value =
+                    index < HEAD_VECTORS ? float4(values[first_vector + index]) : 0;
+                weighted[part] = rescale * weighted[part] + weight * value;
+            }
+            largest = merged;
+        }
+    }
+    for (uint offset = HEAD_LANES; offset < 32; offset *= 2) {
+        const float other_largest = simd_shuffle_xor(largest, offset);
+        const float other_normalizer = simd_shuffle_xor(normalizer, offset);
+        const float merged = max(largest, other_largest);
+        const float own = exp(largest - merged);
+        const float other = exp(other_largest - merged);
+        normalizer = own * normalizer + other * other_normalizer;
+        for (uint part = 0; part < slices; ++part) {
+            weighted[part] = own * weighted[part] + other * simd_shuffle_xor(weighted[part], offset);
         }
         largest = merged;
     }
-
-    const float group_largest = simd_max(largest);
-    const float group_rescale = exp(largest - group_largest);
-    const float group_normalizer = simd_sum(normalizer * group_rescale);
-    for (uint index = 0; index < HEAD_VECTORS; ++index) {
-        const float4 sum = simd_sum(weighted[index] * group_rescale);
-        if (lane == 0) {
-            weighted_values[group * HEAD_VECTORS + index] = sum;
+    if (stream == 0) {
+        for (uint part = 0; part < slices; ++part) {
+            const uint index = slice + part * HEAD_LANES;
+            if (index < HEAD_VECTORS) {
+                weighted_values[group * HEAD_VECTORS + index] = weighted[part];
+            }
         }
     }
     if (lane == 0) {
-        largest_scores[group] = group_largest;
-        normalizers[group] = group_normalizer;
+        largest_scores[group] = largest;
+        normalizers[group] = normalizer;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint index = thread_index; index < HEAD_VECTORS; index += threads) {
-        float merged = -MAXFLOAT;
-        for (uint part = 0; part < groups; ++part) {
-            merged = max(merged, largest_scores[part]);
-        }
-        float total = 0;
-        float4 sum = 0;
-        for (uint part = 0; part < groups; ++part) {
-            const float rescale = exp(largest_scores[part] - merged);
-            total += normalizers[part] * rescale;
-            sum += weighted_values[part * HEAD_VECTORS + index] * rescale;
-        }
-        reinterpret_cast<device packed_vec<stored, 4>*>(output + query_offset)[index] =
-            packed_vec<stored, 4>(vec<stored, 4>(sum / total));
+    if (group != 0 || stream != 0) {
+        return;
     }
+    const uint part = head_row * grid.z + position.z;
+    for (uint index = slice; index < HEAD_VECTORS; index += HEAD_LANES) {
+        float merged;
+        float total;
+        const float4 sum = join_groups(index, groups, largest_scores, normalizers,
+                                       weighted_values, merged, total);
+        if (grid.z == 1) {
+            reinterpret_cast<device packed_vec<stored, 4>*>(output + head_row * width)[index] =
+                packed_vec<stored, 4>(vec<stored, 4>(sum / total));
+        } else {
+            partial_values[part * HEAD_VECTORS + index] = sum;
+            if (index == 0) {
+                partial_stats[part] = float2(merged, total);
+            }
+        }
+    }
+}
+
+kernel void merge_rows(device const float4* partial_values [[buffer(0)]],
+                       device const float2* partial_stats [[buffer(1)]],
+                       device stored* output [[buffer(2)]],
+                       constant uint& splits [[buffer(3)]],
+                       uint2 position [[thread_position_in_grid]]) {
+    const uint index = position.x;
+    const uint first = position.y * splits;
+    float merged = -MAXFLOAT;
+    for (uint part = 0; part < splits; ++part) {
+        merged = max(merged, partial_stats[first + part].x);
+    }
+    float total = 0;
+    float4 sum = 0;
+    for (uint part = 0; part < splits; ++part) {
+        const float rescale = exp(partial_stats[first + part].x - merged);
+        total += partial_stats[first + part].y * rescale;
+        sum += partial_values[(first + part) * HEAD_VECTORS + index] * rescale;
+    }
+    reinterpret_cast<device packed_vec<stored, 4>*>(output + position.y * HEAD_VECTORS * 4)[index] =
+        packed_vec<stored, 4>(vec<stored, 4>(sum / total));
 }
 
 kernel void split_queries(device const float* q [[buffer(0)]],

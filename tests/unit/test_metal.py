@@ -652,3 +652,75 @@ def test_rotary_projections_match_separate_steps(precision, pairs):
 def test_rotary_projections_fall_back(precision, channels, group):
     backend = open_backend(precision, *gated_model(channels), GpuSettings(quantized_group=group))
     assert not backend.model.rotary_prompt and not backend.model.rotary_decode
+
+
+def split_model():
+    spec = ModelSpec(
+        layers=2,
+        channels=64,
+        intermediate_channels=40,
+        query_heads=4,
+        kv_heads=2,
+        vocabulary_rows=50,
+        max_positions=300,
+        norm_epsilon=1e-6,
+        rope_base=10000.0,
+        stop_ids=(),
+    )
+    return spec, random_model(spec, seed=6)
+
+
+def normalized_rms(actual, expected):
+    return np.sqrt(np.mean((actual - expected) ** 2) / np.mean(expected**2))
+
+
+@pytest.mark.parametrize("precision", ["metal", "metal-fp32", "metal-int8"])
+@pytest.mark.parametrize("paged", [True, False])
+@pytest.mark.parametrize(("keys", "splits"), [(4, 3), (16, 32), (7, 5), (1, 300)])
+def test_split_decode_attention_matches_one_pass(precision, paged, keys, splits):
+    spec, weights = split_model()
+    whole = open_backend(precision, spec, weights, GpuSettings(decode_split_keys=1 << 20))
+    split = open_backend(
+        precision, spec, weights, GpuSettings(decode_split_keys=keys, decode_splits=splits)
+    )
+    reference = open_backend("numpy", spec, weights)
+    ids = np.random.default_rng(9).integers(0, 50, 260)
+    storage = split.create_storage(20, 16)
+    caches = [
+        whole.create_cache(260),
+        storage.open(260) if paged else split.create_cache(260),
+        reference.create_cache(260),
+    ]
+    limit = MAX_FP32_NORMALIZED_RMS if precision == "metal-fp32" else MAX_FP16_NORMALIZED_RMS
+    start = 0
+    for rows in (200, 1, 1, 3, 1, 4, 1):
+        chunk = ids[start : start + rows]
+        expected, actual, exact = (
+            engine.forward(chunk, cache)
+            for engine, cache in zip((whole, split, reference), caches, strict=True)
+        )
+        closeness = limit / 10 if precision == "metal-fp32" else limit / 2
+        assert normalized_rms(actual, expected) <= closeness, (rows, start)
+        baseline = normalized_rms(expected, exact)
+        assert normalized_rms(actual, exact) <= 1.05 * baseline + limit / 10, (rows, start)
+        start += rows
+
+
+@pytest.mark.parametrize("precision", ["metal", "metal-fp32", "metal-int8"])
+@pytest.mark.parametrize("paged", [True, False])
+@pytest.mark.parametrize("cached", [5, 45])
+def test_split_decode_attention_scores_rows_like_single_steps(precision, paged, cached):
+    spec, weights = split_model()
+    backend = open_backend(
+        precision, spec, weights, GpuSettings(decode_split_keys=8, decode_splits=6)
+    )
+    ids = np.random.default_rng(10).integers(0, 50, 120)
+    for rows in (2, 5, backend.identical_rows):
+        storage = backend.create_storage(20, 16)
+        caches = [storage.open(140) if paged else backend.create_cache(140) for _ in range(2)]
+        for cache in caches:
+            backend.forward(ids[:cached], cache)
+        scored = backend.score(ids[cached : cached + rows], caches[0], rows)
+        stepped = np.stack([backend.forward(ids[[cached + row]], caches[1]) for row in range(rows)])
+        np.testing.assert_array_equal(scored, stepped)
+        np.testing.assert_array_equal(*(backend.forward([3], cache) for cache in caches))

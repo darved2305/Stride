@@ -5,6 +5,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -77,6 +78,7 @@ enum Slot : std::size_t {
     kTotals,
     kAttendedHeads,
     kExpandedWeight,
+    kPartials,
     kSlotCount,
 };
 
@@ -295,7 +297,8 @@ struct Model::State {
     void prepare_gated_projection();
     void prepare_rotary();
     bool fuses_gate(std::size_t rows) const;
-    void prepare(std::size_t rows, std::size_t visible_tokens);
+    void prepare(std::size_t rows, std::size_t visible_tokens, std::size_t partial_elements = 0);
+    std::size_t decode_splits(std::size_t visible_tokens) const;
     void prepare_inputs(std::size_t rows, std::size_t pages);
     Tensor slot(std::size_t index, std::size_t rows, std::size_t columns) const;
 
@@ -319,6 +322,7 @@ struct Model::State {
     id<MTLComputePipelineState> expand_int8;
     std::array<id<MTLComputePipelineState>, kMaxRowsPerKernel> project_rows_int8;
     id<MTLComputePipelineState> rotate;
+    id<MTLComputePipelineState> merge_rows;
     CacheKernels contiguous_kernels;
     std::map<std::size_t, CacheKernels> paged_kernels;
     std::size_t prompt_attention_bytes = 0;
@@ -495,7 +499,8 @@ DirectRows direct_rows(const Tuning& tuning, Precision precision, bool same_as_s
 
 ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, Precision precision,
                        bool fused_attention, bool fused_gate, const DirectRows& direct,
-                       std::size_t rows, std::size_t visible_tokens) {
+                       std::size_t rows, std::size_t visible_tokens,
+                       std::size_t partial_elements) {
     const std::size_t channels = checked_product(rows, shape.channels);
     const std::size_t kv_channels = checked_product(rows, shape.kv_channels());
     const std::size_t intermediate =
@@ -527,6 +532,7 @@ ArenaPlan plan_scratch(const ModelShape& shape, const Tuning& tuning, Precision 
     lifetimes[kTotals] = {!materialized_scores ? 0 : checked_product(rows, shape.query_heads), kAttend,
                           kAttend};
     lifetimes[kAttendedHeads] = {batched_channels, kAttend, kAttend};
+    lifetimes[kPartials] = {partial_elements, kAttend, kAttend};
     if (precision == Precision::int8 && rows > direct.projection) {
         const std::size_t largest_matrix =
             checked_product(shape.channels,
@@ -551,7 +557,8 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
         throw std::invalid_argument("Metal attention needs a head width divisible by 4");
     }
     if (tuning.prompt_rows_per_submission == 0 || tuning.attention_score_bytes == 0 ||
-        tuning.decode_threads_per_head == 0 || tuning.quantized_group == 0 ||
+        tuning.decode_threads_per_head == 0 || tuning.decode_split_keys == 0 ||
+        tuning.decode_splits == 0 || tuning.quantized_group == 0 ||
         tuning.quantized_group % 4 != 0 || tuning.direct_rows == 0 ||
         tuning.direct_projection_rows == 0 || tuning.direct_projection_rows_int8 == 0 ||
         tuning.direct_attention_rows == 0 || tuning.direct_gate_rows == 0 ||
@@ -576,6 +583,8 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
         @"QUANTIZED_GROUP" : @(tuning.quantized_group),
         @"MAX_DIRECT_ROWS" : @(kMaxRowsPerKernel),
         @"HEAD_VECTORS" : @(shape.head_width() / 4),
+        @"HEAD_LANES" : @(std::min<std::size_t>(std::bit_ceil(shape.head_width() / 4),
+                                                kMatrixLanes)),
         @"PROMPT_QUERY_BLOCK" : @(tuning.prompt_attention_rows),
         @"PROMPT_KEY_BLOCK" : @(tuning.prompt_attention_keys),
         @"TILE_PADDING_VECTORS" : @(kTilePaddingVectors)
@@ -598,6 +607,7 @@ Model::State::State(const ModelShape& model_shape, const ModelWeights& weights, 
         project_rows_int8[index] = pipeline(@"project_rows_int8", narrow(index + 1));
     }
     rotate = pipeline(@"rotate");
+    merge_rows = pipeline(@"merge_rows");
     prepare_accelerated_attention(options);
     prepare_gated_projection();
     prepare_rotary();
@@ -1086,9 +1096,18 @@ std::size_t Model::State::prompt_attention_threads(const CacheKernels& kernels) 
            kernels.attend_prompt.threadExecutionWidth;
 }
 
-void Model::State::prepare(std::size_t rows, std::size_t visible_tokens) {
+std::size_t Model::State::decode_splits(std::size_t visible_tokens) const {
+    if (visible_tokens <= tuning.decode_split_keys) {
+        return 1;
+    }
+    return std::min(tuning.decode_splits,
+                    (visible_tokens + tuning.decode_split_keys - 1) / tuning.decode_split_keys);
+}
+
+void Model::State::prepare(std::size_t rows, std::size_t visible_tokens,
+                           std::size_t partial_elements) {
     plan = plan_scratch(shape, tuning, precision, fused_prompt_attention, fuses_gate(rows), direct,
-                        rows, visible_tokens);
+                        rows, visible_tokens, partial_elements);
     grow(scratch, checked_product(plan.capacity_elements, sizeof(float)));
 }
 
@@ -1549,15 +1568,36 @@ void encode_append(const State&, Submission& submission, const Tensor& k, const 
     dispatch_elements(encoder, append, k.columns, k.rows);
 }
 
+Tensor matrix_at(const Tensor& tensor, std::size_t element_offset, std::size_t element_bytes,
+                 std::size_t rows, std::size_t columns) {
+    return {tensor.buffer, tensor.offset_bytes + element_offset * element_bytes, rows, columns};
+}
+
+std::size_t partial_elements(std::size_t rows, std::size_t query_heads, std::size_t width,
+                             std::size_t splits) {
+    return (checked_product(rows * query_heads * splits, width + 2) + 3) / 4 * 4;
+}
+
 template <typename State>
 void encode_direct_attention(const State& state, Submission& submission, const Tensor& q,
                              const CacheView& cache, const Tensor& attended,
-                             const AttentionShape& shape) {
+                             const AttentionShape& shape, const Tensor& partials,
+                             std::size_t splits) {
+    const bool split = splits > 1;
     const id<MTLComputePipelineState> attend_rows = cache.kernels.attend_rows;
     const id<MTLComputeCommandEncoder> encoder = submission.compute(attend_rows);
+    const std::size_t parts = q.rows * shape.query_heads * splits;
+    const Tensor partial_values = matrix_at(partials, 0, sizeof(float), parts, shape.head_width);
+    const Tensor partial_stats =
+        matrix_at(partials, parts * shape.head_width, sizeof(float), parts, 2);
     bind(encoder, {q, cache.keys, cache.values, attended});
     bind_value(encoder, shape, 4);
+    bind_value(encoder, narrow(state.tuning.decode_split_keys), 5);
     bind_pages(encoder, cache);
+    const Tensor& stats_target = split ? partial_stats : attended;
+    const Tensor& values_target = split ? partial_values : attended;
+    [encoder setBuffer:stats_target.buffer offset:stats_target.offset_bytes atIndex:7];
+    [encoder setBuffer:values_target.buffer offset:values_target.offset_bytes atIndex:8];
     const std::size_t sum_bytes = shape.head_width * sizeof(float);
     const std::size_t threads =
         group_threads(attend_rows, state.tuning.decode_threads_per_head,
@@ -1566,13 +1606,15 @@ void encode_direct_attention(const State& state, Submission& submission, const T
     [encoder setThreadgroupMemoryLength:groups * kMemoryAlignment atIndex:0];
     [encoder setThreadgroupMemoryLength:groups * kMemoryAlignment atIndex:1];
     [encoder setThreadgroupMemoryLength:groups * sum_bytes atIndex:2];
-    [encoder dispatchThreadgroups:MTLSizeMake(shape.query_heads, q.rows, 1)
+    [encoder dispatchThreadgroups:MTLSizeMake(shape.query_heads, q.rows, splits)
             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-}
-
-Tensor matrix_at(const Tensor& tensor, std::size_t element_offset, std::size_t element_bytes,
-                 std::size_t rows, std::size_t columns) {
-    return {tensor.buffer, tensor.offset_bytes + element_offset * element_bytes, rows, columns};
+    if (split) {
+        const id<MTLComputeCommandEncoder> merge = submission.compute(state.merge_rows);
+        bind(merge, {partial_values, partial_stats, attended});
+        bind_value(merge, narrow(splits), 3);
+        dispatch_elements(merge, state.merge_rows, shape.head_width / 4,
+                          q.rows * shape.query_heads);
+    }
 }
 
 template <typename State>
@@ -1844,7 +1886,24 @@ std::vector<std::vector<float>> Model::forward_batch(std::span<const BatchEntry>
             for (const Segment& segment : segments) {
                 chunk_visible = std::max(chunk_visible, segment.cached_tokens + segment.rows);
             }
-            state.prepare(rows, chunk_visible);
+            const auto splits_for = [&](const Segment& segment) -> std::size_t {
+                const bool direct_attention =
+                    segment.rows == 1 || segment.sequence->ids.size() <= state.direct.attention ||
+                    (segment.sequence->paged && !state.fused_prompt_attention);
+                if (!direct_attention || segment.rows > state.direct.attention) {
+                    return 1;
+                }
+                return state.decode_splits(segment.cached_tokens + segment.rows);
+            };
+            std::size_t partial_total = 0;
+            for (const Segment& segment : segments) {
+                const std::size_t splits = splits_for(segment);
+                if (splits > 1) {
+                    partial_total +=
+                        partial_elements(segment.rows, shape.query_heads, width, splits);
+                }
+            }
+            state.prepare(rows, chunk_visible, partial_total);
             const std::size_t tile_heads =
                 heads_per_tile(shape, state.tuning, rows, chunk_visible);
             const Tensor hidden = state.slot(kHidden, rows, channels);
@@ -1907,14 +1966,23 @@ std::vector<std::vector<float>> Model::forward_batch(std::span<const BatchEntry>
                                   part(v, segment, sizeof(float)), cached(segment),
                                   attention_shape(segment));
                 }
+                const Tensor partials = state.slot(kPartials, 1, partial_total);
+                std::size_t partial_start = 0;
                 for (const Segment& segment : segments) {
                     const Tensor queries = part(q, segment, sizeof(float));
                     const Tensor output = part(attended, segment, state.stored_element_bytes);
                     if (segment.rows == 1 ||
                         segment.sequence->ids.size() <= state.direct.attention ||
                         (segment.sequence->paged && !state.fused_prompt_attention)) {
-                        encode_direct_attention(state, submission, queries, cached(segment),
-                                                output, attention_shape(segment));
+                        const std::size_t splits = splits_for(segment);
+                        encode_direct_attention(
+                            state, submission, queries, cached(segment), output,
+                            attention_shape(segment),
+                            matrix_at(partials, partial_start, sizeof(float), 1, 1), splits);
+                        if (splits > 1) {
+                            partial_start +=
+                                partial_elements(segment.rows, shape.query_heads, width, splits);
+                        }
                     } else if (state.fused_prompt_attention) {
                         encode_prompt_attention(state, submission, queries, cached(segment),
                                                 output, attention_shape(segment));

@@ -19,7 +19,9 @@ def require_positive_integers(settings: object, names: tuple[str, ...]) -> None:
 class GpuSettings:
     prompt_rows_per_submission: int = 2048
     attention_score_bytes: int = 8 << 20
-    decode_threads_per_head: int = 128
+    decode_threads_per_head: int = 256
+    decode_split_keys: int = 128
+    decode_splits: int = 12
     quantized_group: int = 128
     direct_rows: int = 24
     direct_projection_rows: int = 8
@@ -42,6 +44,8 @@ class GpuSettings:
                 "prompt_rows_per_submission",
                 "attention_score_bytes",
                 "decode_threads_per_head",
+                "decode_split_keys",
+                "decode_splits",
                 "quantized_group",
                 "direct_rows",
                 "direct_projection_rows",
