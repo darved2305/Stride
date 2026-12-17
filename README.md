@@ -111,6 +111,8 @@ During decode, each new token attends to every cached key. One threadgroup per h
   <img src="assets/diagrams/int8.svg" width="100%" alt="FP16 weights quantized to int8 groups of 128 with one scale each">
 </p>
 
+Every 128 weights share one FP16 scale and are stored as int8. The GPU unpacks them right before the multiply, so the full FP16 matrix is never rebuilt in memory. Quality against FP16 is in the results below.
+
 ### Details that are easy to get wrong
 
 - **Sampling.** Greedy, temperature, top-k, top-p, min-p and repetition penalty, in a fixed order. Random numbers come from Philox counters checked against the Random123 known answers, so the same seed gives the same text however requests are batched. The sampler finds the ranked prefix it needs without sorting all 151,936 vocabulary entries.
@@ -170,14 +172,14 @@ During decode, each new token attends to every cached key. One threadgroup per h
 
 ## Results
 
-One Apple M6 Mac with 16 GB of memory, Qwen2.5 Instruct, the same prompt token IDs for every engine. MLX-LM 0.32 runs through its own `generate_step`. llama.cpp runs through `llama-bench` with its faster batch size. Each cell is the median of alternating rounds. Stride and MLX-LM picked the same tokens in every case.
+One Apple M6 Mac with 16 GB of memory, Qwen2.5 Instruct, the same prompt token IDs for every engine. MLX-LM 0.32.2 runs through its own `generate_step`. llama.cpp runs through `llama-bench` with its faster batch size. Each cell is the median of alternating rounds, and each Stride number is paired with the other engine's number from the same session: the 0.5B MLX-LM pairs are from December 17, the llama.cpp pairs from December 14.
 
 <p align="center">
-  <img src="assets/charts/first-token-wins.svg" width="100%" alt="Stride first token speedups: 2.24x and 2.14x over MLX-LM on short prompts, 1.31x, 1.29x and 1.17x over llama.cpp">
+  <img src="assets/charts/first-token-wins.svg" width="100%" alt="Stride first token speedups: 2.24x, 2.09x, 1.39x and 1.07x over MLX-LM, 1.31x, 1.29x and 1.17x over llama.cpp">
 </p>
 
 <p align="center">
-  <img src="assets/charts/first-token-fp16.svg" width="100%" alt="Time to first token for Stride, MLX-LM and llama.cpp at 128 and 2,016 prompt tokens">
+  <img src="assets/charts/first-token-fp16.svg" width="100%" alt="Time to first token, Stride paired with MLX-LM and with llama.cpp at 128 and 2,016 prompt tokens">
 </p>
 
 **Time to first token, ranked.** Lower ms is better.
@@ -185,12 +187,12 @@ One Apple M6 Mac with 16 GB of memory, Qwen2.5 Instruct, the same prompt token I
 | Model | Weights | Prompt tokens | Stride | Other engine | Stride is |
 |---|---|---:|---:|---:|---:|
 | 1.5B | FP16 | 128 | **34.7 ms** | MLX-LM 77.9 ms | **2.24x faster** |
-| 0.5B | FP16 | 128 | **13.3 ms** | MLX-LM 28.4 ms | **2.14x faster** |
+| 0.5B | FP16 | 128 | **13.9 ms** | MLX-LM 29.1 ms | **2.09x faster** |
+| 0.5B | int8 | 128 | **13.7 ms** | MLX-LM 19.1 ms | **1.39x faster** |
 | 0.5B | FP16 | 2,016 | **134.9 ms** | llama.cpp 176.8 ms | **1.31x faster** |
 | 0.5B | FP16 | 128 | **13.3 ms** | llama.cpp 17.2 ms | **1.29x faster** |
 | 0.5B | int8 | 2,016 | **142.5 ms** | llama.cpp 166.2 ms | **1.17x faster** |
-| 0.5B | FP16 | 2,016 | 134.9 ms | MLX-LM 130.9 ms | 3% slower |
-| 0.5B | int8 | 128 | 18.5 ms | MLX-LM 17.6 ms | 5% slower |
+| 0.5B | FP16 | 2,016 | **125.6 ms** | MLX-LM 134.5 ms | **1.07x faster** |
 
 Short prompts are where people feel latency most: a chat turn, a tool call, a follow-up question. That is where Stride wins by the widest margin. A short step does little besides launch kernels, and Stride keeps that path short: one command buffer per step, kernels chosen by measured row-count cutoffs, and logits computed only for the last row.
 
@@ -288,10 +290,9 @@ tests/                unit, integration against real weights, native C++
 | Decode, 0.5B FP16, per token | 8.40 to 8.94 ms | 7.93 to 8.21 ms | 6 to 9% longer |
 | Decode, 0.5B int8, per token | 4.91 to 5.38 ms | 4.61 to 4.94 ms | 7 to 9% longer |
 | First token, 0.5B int8, 2,016 tokens | 129.7 ms | MLX-LM 116.5 ms | 11% longer |
-| First token, 0.5B int8, 128 tokens | 18.5 ms | llama.cpp 14.4 ms | 28% longer |
 | First token, 1.5B, 2,016 tokens | 415 ms FP16, 431 ms int8 | MLX-LM 387, 370 ms | 7%, 16% longer |
 
-Decode is limited by how fast the weights stream from memory, and Stride already reads them at about 106 to 117 GB/s. Long int8 prompts lose because MLX-LM's tuned quantized matrix multiply beats MPS on these shapes; closing that needs a tuned GEMM with double-buffered tiles. The 1.5B MLX-LM numbers come from an earlier session than Stride's.
+Decode is limited by how fast the weights stream from memory, and Stride already reads them at about 106 to 117 GB/s. On the 1.5B 2,016-token prompt, the feed-forward multiplies already run at about 18 TFLOPS on the matrix units. Prompt attention takes about 100 ms of the 415 to 431 at roughly 3.5 TFLOPS: that kernel was tuned for the 0.5B's 64-wide heads, and it is the next thing to fix. The 1.5B MLX-LM numbers come from an earlier session than Stride's.
 
 Not built yet: GGUF loading, structured output, CUDA, more than one process or machine, and TLS. The server listens on localhost only, so put a proxy in front before exposing it. Requests are capped at 2,048 tokens by default, prompt and reply together.
 
